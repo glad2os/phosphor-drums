@@ -19,4 +19,4 @@ codegen-units = 1
 crate-type = ["rlib", "staticlib"]
 
 [workspace]
-members = ["core", "snare"]
+members = ["core", "metal", "snare"]
