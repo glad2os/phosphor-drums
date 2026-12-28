@@ -77,9 +77,9 @@ Format 2 keeps the PK11 header and maps controls by ID. Missing controls use fac
 
 ```sh
 cargo fmt --all -- --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked --all-features
-cargo test --locked --release --all-features
+cargo clippy --workspace --locked --all-targets -- -D warnings
+cargo test --workspace --locked --all-features
+cargo test --workspace --locked --release --all-features
 ```
 
 The macOS job also loads the compiled bundle in a JUCE host at 44.1, 48 and 96 kHz. It checks MIDI timing, stereo output, state recall, editor interactions and WAV export. It compares the version 1.1 state and audio in `tests/fixtures` and checks Vol. 1 settings against `Bank.h`. Editor tests write to `target/`. Use `target/vst/Inspect --screenshots` to update README images.

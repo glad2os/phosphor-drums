@@ -9,6 +9,7 @@ vst = []
 
 [dependencies]
 hound = "3.5.1"
+phosphor-core = { path = "core" }
 
 [profile.release]
 lto = "thin"
@@ -16,3 +17,6 @@ codegen-units = 1
 
 [lib]
 crate-type = ["rlib", "staticlib"]
+
+[workspace]
+members = ["core"]
