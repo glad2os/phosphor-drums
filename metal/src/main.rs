@@ -1,0 +1,277 @@
+use hound::{SampleFormat, WavSpec, WavWriter};
+use metal::{Articulation, LATENCY, Model, Params, SPECS, Voice};
+use std::{
+    error::Error,
+    fmt::Write as _,
+    fs::File,
+    io::{BufWriter, Write as _},
+    path::{Path, PathBuf},
+};
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+const RATE: u32 = 48000;
+const SEED: u64 = 1;
+const BPM: f64 = 122.;
+const HELP: &str = "metal synth [OPTIONS] [-o metal.wav]
+metal audition hats [-o DIRECTORY] [--rate 48000]
+Output is stereo 32-bit float WAV. Existing files are protected.
+Options:
+  --model 808 (ring, plate and wav are not available yet)
+  --velocity 0..1 (default 1) --seed INTEGER (default 1)
+  --rate 32000..384000 (default 48000)";
+
+fn help() -> String {
+    let mut text = HELP.to_string();
+    for s in SPECS {
+        write!(
+            text,
+            "\n  --{} {}..{} (default {})",
+            s.id, s.min, s.max, s.start
+        )
+        .unwrap();
+    }
+    text
+}
+fn name(model: Model) -> &'static str {
+    match model {
+        Model::M808 => "808",
+        Model::Ring => "ring",
+        Model::Plate => "plate",
+        Model::Wav => "wav",
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Hit {
+    seconds: f64,
+    velocity: f32,
+    how: Articulation,
+}
+fn at(seconds: f64, velocity: f32, how: Articulation) -> Hit {
+    Hit {
+        seconds,
+        velocity,
+        how,
+    }
+}
+
+/// Render a sequence and cut the delay of the engine from its start.
+fn render(voice: &mut Voice, p: &Params, hits: &[Hit], rate: u32) -> Result<[Vec<f32>; 2]> {
+    let mut out = [Vec::new(), Vec::new()];
+    for (i, h) in hits.iter().enumerate() {
+        let left = voice.hit(p, h.velocity, h.how)?;
+        let start = out[0].len();
+        let end = hits.get(i + 1).map_or(start + left, |next| {
+            (next.seconds * rate as f64).round() as usize
+        });
+        let [l, r] = &mut out;
+        l.resize(end, 0.);
+        r.resize(end, 0.);
+        voice.render(&mut l[start..], &mut r[start..]);
+    }
+    for channel in &mut out {
+        channel.drain(..LATENCY);
+    }
+    Ok(out)
+}
+fn save(path: &Path, audio: &[Vec<f32>; 2], rate: u32) -> Result<()> {
+    let spec = WavSpec {
+        channels: 2,
+        sample_rate: rate,
+        bits_per_sample: 32,
+        sample_format: SampleFormat::Float,
+    };
+    let file = File::create_new(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut writer = WavWriter::new(BufWriter::new(file), spec)?;
+    for (&l, &r) in audio[0].iter().zip(&audio[1]) {
+        writer.write_sample(l)?;
+        writer.write_sample(r)?;
+    }
+    Ok(writer.finalize()?)
+}
+
+fn preset(changes: &[(&str, f32)]) -> Params {
+    let mut p = Params::default();
+    for &(id, v) in changes {
+        assert!(p.set(id, v), "unknown control {id}");
+    }
+    p
+}
+/// Options that differ from the start preset, in `metal synth` syntax.
+fn options(p: &Params) -> String {
+    let mut text = format!("--model {}", name(p.model));
+    for s in SPECS {
+        let v = p.get(s.id).unwrap();
+        if v != s.start {
+            write!(text, " --{} {v}", s.id).unwrap();
+        }
+    }
+    text
+}
+
+struct Take {
+    file: String,
+    about: String,
+    events: &'static str,
+    p: Params,
+    hits: Vec<Hit>,
+}
+/// Two bars of sixteenths: open hats between the kicks, closed ones elsewhere.
+fn pattern() -> Vec<Hit> {
+    const BAR: [f32; 16] = [
+        0.7, 0.4, 0.95, 0.35, 0.65, 0.4, 0.95, 0.45, 0.7, 0.35, 0.95, 0.4, 0.65, 0.5, 1., 0.55,
+    ];
+    (0..32)
+        .map(|i| {
+            let how = match i % 4 {
+                2 => Articulation::Open,
+                _ => Articulation::Closed,
+            };
+            at(i as f64 * 60. / BPM / 4., BAR[i % 16], how)
+        })
+        .collect()
+}
+#[rustfmt::skip]
+fn hats() -> Vec<Take> {
+    type Sound = (&'static str, &'static str, &'static [(&'static str, f32)]);
+    const SOUNDS: [Sound; 6] = [
+        ("start", "start preset", &[]),
+        ("tight", "high, short and dry", &[("tune", 5.), ("size", 0.), ("choke", 0.95), ("decay", 260.), ("noise", 0.05), ("lowcut", 8000.), ("stick", 0.7)]),
+        ("dirty", "low cut, strong drive", &[("size", 0.35), ("lowcut", 3200.), ("drive", 16.), ("decay", 380.), ("color", 0.), ("noise", 0.1), ("spread", 0.4)]),
+        ("airy", "mostly noise, wide", &[("noise", 0.9), ("color", 0.6), ("lowcut", 7000.), ("decay", 600.), ("damp", 0.1), ("spread", 0.8), ("choke", 0.5)]),
+        ("bell-like", "two harmonic oscillators, low cut", &[("density", 0.), ("clang", 0.), ("tune", 7.), ("lowcut", 2500.), ("noise", 0.), ("decay", 500.), ("damp", 0.5)]),
+        ("long", "slow open hat, loose pedal", &[("size", 0.5), ("tune", 3.), ("decay", 1400.), ("choke", 0.15), ("damp", 0.2), ("noise", 0.25), ("lowcut", 5000.), ("drive", 6.)]),
+    ];
+    use Articulation::{Closed, Knob, Open, Pedal};
+    let mut list = Vec::new();
+    for (i, (title, about, changes)) in SOUNDS.into_iter().enumerate() {
+        for (state, how) in [("closed", Closed), ("open", Open)] {
+            list.push(Take { file: format!("hat-{}-{title}-{state}.wav", i + 1), about: format!("{about}, {state}"), events: if how == Open { "note 46" } else { "note 42" }, p: preset(changes), hits: vec![at(0., 1., how)] });
+        }
+    }
+    for pedal in [0., 0.25, 0.5, 0.75, 1.] {
+        list.push(Take { file: format!("pedal-{pedal:.2}.wav"), about: "start preset, pedal series".into(), events: "one hit, openness from the knob", p: preset(&[("pedal", pedal)]), hits: vec![at(0., 1., Knob)] });
+    }
+    // A longer decay leaves enough sound to choke.
+    const RINGING: &[(&str, f32)] = &[("decay", 1200.)];
+    list.push(Take { file: "choke-closed.wav".into(), about: "open hat closed by a closed hit".into(), events: "note 46 at 0 ms, note 42 at 300 ms", p: preset(RINGING), hits: vec![at(0., 1., Open), at(0.3, 0.8, Closed)] });
+    list.push(Take { file: "choke-pedal.wav".into(), about: "open hat closed by the pedal".into(), events: "note 46 at 0 ms, note 44 at 300 ms", p: preset(RINGING), hits: vec![at(0., 1., Open), at(0.3, 0.8, Pedal)] });
+    for vary in [0., 0.3] {
+        list.push(Take { file: format!("pattern-vary-{vary}.wav"), about: "two bars of sixteenths at 122 BPM".into(), events: "note 46 on every third sixteenth of a beat, note 42 elsewhere", p: preset(&[("vary", vary)]), hits: pattern() });
+    }
+    list
+}
+
+fn audition(dir: &Path, rate: u32) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let mut index = File::create_new(dir.join("INDEX.md"))
+        .map_err(|e| format!("{}: {e}", dir.join("INDEX.md").display()))?;
+    let mut text = format!(
+        "# Phosphor Metal audition: hats\n\n\
+         Stereo 32-bit float WAV, {rate} Hz, seed {SEED}. Options show the difference from the \
+         start preset.\nPeak and RMS are measurements, not a judgement of the sound.\n\n\
+         | File | What it is | Events | Options | Peak dBFS | RMS dBFS | Length ms |\n\
+         |---|---|---|---|---:|---:|---:|\n"
+    );
+    let list = hats();
+    for t in &list {
+        let audio = render(&mut Voice::new(rate, SEED)?, &t.p, &t.hits, rate)?;
+        save(&dir.join(&t.file), &audio, rate)?;
+        let all = || audio.iter().flatten();
+        let peak = all().fold(0f32, |m, v| m.max(v.abs()));
+        let power = all().map(|v| v * v).sum::<f32>() / (2 * audio[0].len()) as f32;
+        writeln!(
+            text,
+            "| {} | {} | {} | `{}` | {:.1} | {:.1} | {:.0} |",
+            t.file,
+            t.about,
+            t.events,
+            options(&t.p),
+            20. * peak.log10(),
+            10. * power.log10(),
+            audio[0].len() as f32 * 1000. / rate as f32,
+        )?;
+    }
+    let bar: Vec<_> = pattern()[..16]
+        .iter()
+        .map(|h| h.velocity.to_string())
+        .collect();
+    writeln!(
+        text,
+        "\nPattern velocities, one bar, played twice: {}.\nSingle hits use velocity 1, both \
+         closing hits 0.8.\n\nStart values:\n",
+        bar.join(" ")
+    )?;
+    for s in SPECS {
+        writeln!(text, "- `{}` {}", s.id, s.start)?;
+    }
+    index.write_all(text.as_bytes())?;
+    println!("{} files in {}", list.len(), dir.display());
+    Ok(())
+}
+
+fn run() -> Result<()> {
+    let mut args = std::env::args().skip(1);
+    let cmd = args.next().unwrap_or_default();
+    if matches!(cmd.as_str(), "" | "-h" | "--help") {
+        println!("{}", help());
+        return Ok(());
+    }
+    let synth = match cmd.as_str() {
+        "synth" => true,
+        "audition" => match args.next().as_deref() {
+            Some("hats") => false,
+            _ => return Err("audition needs a set: hats".into()),
+        },
+        _ => return Err(help().into()),
+    };
+    let mut out = PathBuf::from(if synth { "metal.wav" } else { "audition" });
+    let (mut p, mut velocity, mut seed, mut rate) = (Params::default(), 1f32, SEED, RATE);
+    while let Some(key) = args.next() {
+        let v = args.next().ok_or(format!("missing value for {key}"))?;
+        match key.as_str() {
+            "-o" => out = v.into(),
+            "--rate" => rate = v.parse()?,
+            "--velocity" if synth => velocity = v.parse()?,
+            "--seed" if synth => seed = v.parse()?,
+            "--model" if synth => {
+                let v = v.to_lowercase();
+                p.model = Model::ALL
+                    .into_iter()
+                    .find(|&m| name(m) == v)
+                    .ok_or("model must be 808, ring, plate or wav")?;
+            }
+            _ => {
+                let id = key.strip_prefix("--").filter(|_| synth).unwrap_or("");
+                let v = v.to_lowercase();
+                let number = v
+                    .trim_end_matches("ms")
+                    .trim_end_matches("db")
+                    .trim_end_matches("hz")
+                    .trim_end_matches("st");
+                if p.get(id).is_none() {
+                    return Err(format!("unknown option {key}").into());
+                }
+                p.set(id, number.parse().map_err(|e| format!("{key} {v}: {e}"))?);
+            }
+        }
+    }
+    if !synth {
+        return audition(&out, rate);
+    }
+    let hits = [at(0., velocity, Articulation::Knob)];
+    let audio = render(&mut Voice::new(rate, seed)?, &p, &hits, rate)?;
+    save(&out, &audio, rate)?;
+    println!(
+        "{}  {:.0} ms",
+        out.display(),
+        audio[0].len() as f32 * 1000. / rate as f32
+    );
+    Ok(())
+}
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("metal: {e}");
+        std::process::exit(1)
+    }
+}
