@@ -95,23 +95,25 @@ impl Tape {
         for h in &mut self.heads {
             h.aim = [0, 1].map(|b| h.aim[b] * bands[b][0]);
         }
-        let quietest = |heads: &[Head; HEADS]| {
+        // The quietest place except `new`. A free one comes before all others.
+        let quietest = |heads: &[Head; HEADS], new: Option<usize>| {
             (0..HEADS)
+                .filter(|&i| Some(i) != new)
                 .min_by(|&a, &b| loudness(&heads[a]).total_cmp(&loudness(&heads[b])))
                 .unwrap()
         };
         let share = bands.map(|b| b[1]);
-        let next = quietest(&self.heads);
+        let next = quietest(&self.heads, None);
         self.heads[next] = Head {
             on: true,
             at: 1.,
             share,
             aim: share,
         };
-        // Fade the quietest one to have a free place for the next hit.
+        // Fade the quietest older one to have a free place for the next hit.
         if self.heads.iter().all(|h| h.on) {
-            let next = quietest(&self.heads);
-            self.heads[next].aim = [0.; 2];
+            let old = quietest(&self.heads, Some(next));
+            self.heads[old].aim = [0.; 2];
         }
     }
     /// Seconds until the last hit ends.

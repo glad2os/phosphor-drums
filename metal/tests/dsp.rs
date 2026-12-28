@@ -1096,3 +1096,32 @@ fn recording_rolls_without_clicks_or_runaway() {
     println!("noise roll grows by {growth:.1} dB");
     assert!((1. ..9.).contains(&growth), "{growth}");
 }
+#[test]
+fn a_quiet_hit_sounds_over_a_loud_roll() {
+    // Only the first 70 ms hold the high tone: later on it shows the last hit alone.
+    let (high, low) = (sine(5000., 48000, 3360), sine(200., 48000, 96000));
+    let wav: Vec<f32> = (0..low.len())
+        .map(|i| 0.5 * low[i] + high.get(i).unwrap_or(&0.))
+        .collect();
+    let mut v = Voice::new(48000, 1).unwrap();
+    v.load(&[wav.clone(), wav], 48000).unwrap();
+    let p = bare(&[]);
+    let mut level = |hits: &[_], at: usize| {
+        v.reset();
+        let [l, _] = play(&mut v, &p, hits);
+        // 20-50 ms after the hit.
+        tone_db(&l[at + LATENCY + 960..][..1440], 5000., 48000.)
+    };
+    // Every place for a hit is taken before the quiet one.
+    let mut hits: Vec<_> = (0..8).map(|i| (i * 4001, 1., Knob)).collect();
+    let at = 8 * 4001;
+    let without = level(&hits, at);
+    hits.push((at, 0.1, Knob));
+    let with = level(&hits, at);
+    let alone = level(&[(0, 0.1, Knob)], 0);
+    println!(
+        "quiet hit: {alone:.1} dB alone, {with:.1} dB in the roll, {without:.1} dB without it"
+    );
+    assert!(with > without + 20.);
+    assert!((with - alone).abs() < 1.);
+}
