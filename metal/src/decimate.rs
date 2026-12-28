@@ -1,9 +1,10 @@
-//! Return from the internal rate to the host rate.
-//! The delay is the same whole number of samples at every quality.
+//! Conversion between the host rate and the internal rate.
+//! The delays are the same whole numbers of samples at every quality.
 use std::f64::consts::PI;
 
-/// Delay of `Decimator` in host samples.
-pub const LATENCY: usize = 21;
+/// Delays of `Upsampler` and `Decimator` in host samples.
+pub const UP: usize = 23;
+pub const DOWN: usize = 21;
 
 /// Taps of the final 2x stage and of the short 4x to 2x stage.
 const LONG: usize = 79;
@@ -62,6 +63,21 @@ impl<const HALF: usize> Halfband<HALF> {
         }
         y
     }
+    /// One input sample, two output samples.
+    #[inline]
+    fn split(&mut self, x: f32) -> [f32; 2] {
+        let size = HALF * 2;
+        self.at = if self.at == 0 { size - 1 } else { self.at - 1 };
+        self.even[self.at] = x;
+        self.even[self.at + size] = x;
+        let x = &self.even[self.at..self.at + size];
+        let (new, old) = x.split_at(HALF);
+        let mut y = 0.;
+        for ((t, a), b) in self.taps.iter().zip(new).zip(old.iter().rev()) {
+            y += t * (a + b);
+        }
+        [x[HALF], 2. * y]
+    }
     fn clear(&mut self) {
         self.odd.fill(0.);
         self.even.fill(0.);
@@ -97,6 +113,42 @@ impl Decimator {
     pub fn clear(&mut self) {
         self.short.clear();
         self.long.clear();
+    }
+}
+
+/// One channel. Lower qualities take every second or fourth sample of the
+/// highest one.
+pub struct Upsampler {
+    long: Halfband<20>,
+    short: Halfband<5>,
+    last: f32,
+}
+impl Upsampler {
+    pub fn new() -> Self {
+        Self {
+            long: Halfband::new(LONG),
+            short: Halfband::new(SHORT),
+            last: 0.,
+        }
+    }
+    /// The first `factor` values of the result are one host sample.
+    #[inline]
+    pub fn next(&mut self, x: f32, factor: usize) -> [f32; 4] {
+        let [first, second] = self.long.split(x);
+        // One more sample of delay makes the sum a whole number of host samples.
+        let [a, b] = self.short.split(self.last);
+        let [c, d] = self.short.split(first);
+        self.last = second;
+        match factor {
+            4 => [a, b, c, d],
+            2 => [a, c, 0., 0.],
+            _ => [a, 0., 0., 0.],
+        }
+    }
+    pub fn clear(&mut self) {
+        self.long.clear();
+        self.short.clear();
+        self.last = 0.;
     }
 }
 
@@ -161,11 +213,32 @@ mod tests {
                     *x = bump(i as f64 + j as f64 / factor as f64) as f32;
                 }
                 let y = d.next(&x, factor);
-                let expected = bump(i as f64 - LATENCY as f64) as f32;
+                let expected = bump(i as f64 - DOWN as f64) as f32;
                 assert!((y - expected).abs() < 1e-3, "{factor} {i} {y} {expected}");
                 if factor == 1 {
                     assert_eq!(y, expected);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn up_and_down_is_a_flat_whole_delay() {
+        for factor in [1, 2, 4] {
+            for hz in [100., 5000., 15000., 20000.] {
+                let (mut up, mut down) = (Upsampler::new(), Decimator::new());
+                let at = |i: usize| (TAU * hz * i as f64 / 44100.).sin();
+                let (mut error, mut power) = (0., 0.);
+                for i in 0..4000 {
+                    let y = down.next(&up.next(at(i) as f32, factor), factor) as f64;
+                    if i >= 200 {
+                        error += (y - at(i - UP - DOWN)).powi(2);
+                        power += at(i - UP - DOWN).powi(2);
+                    }
+                }
+                let error = 10. * (error / power).log10();
+                println!("{factor}x {hz} Hz: error {error:.1} dB");
+                assert!(error < -50., "{factor} {hz} {error}");
             }
         }
     }

@@ -1,5 +1,5 @@
 use hound::{SampleFormat, WavSpec, WavWriter};
-use metal::{Articulation, LATENCY, Model, Params, SPECS, Voice};
+use metal::{Articulation, Kit, LATENCY, Model, Params, SPECS, Voice};
 use std::{
     error::Error,
     fmt::Write as _,
@@ -13,10 +13,11 @@ const RATE: u32 = 48000;
 const SEED: u64 = 1;
 const BPM: f64 = 122.;
 const HELP: &str = "metal synth [OPTIONS] [-o metal.wav]
-metal audition hats [-o DIRECTORY] [--rate 48000]
+metal audition hats|cymbals [-o DIRECTORY] [--rate 48000]
 Output is stereo 32-bit float WAV. Existing files are protected.
 Options:
-  --model 808 (ring, plate and wav are not available yet)
+  --kit hat|ride|crash (starting point, later options change it)
+  --model 808|plate (ring and wav are not available yet)
   --velocity 0..1 (default 1) --seed INTEGER (default 1)
   --rate 32000..384000 (default 48000)";
 
@@ -90,8 +91,9 @@ fn save(path: &Path, audio: &[Vec<f32>; 2], rate: u32) -> Result<()> {
     Ok(writer.finalize()?)
 }
 
-fn preset(changes: &[(&str, f32)]) -> Params {
+fn preset(kit: Kit, changes: &[(&str, f32)]) -> Params {
     let mut p = Params::default();
+    p.apply(kit);
     for &(id, v) in changes {
         assert!(p.set(id, v), "unknown control {id}");
     }
@@ -146,34 +148,101 @@ fn hats() -> Vec<Take> {
     let mut list = Vec::new();
     for (i, (title, about, changes)) in SOUNDS.into_iter().enumerate() {
         for (state, how) in [("closed", Closed), ("open", Open)] {
-            list.push(Take { file: format!("hat-{}-{title}-{state}.wav", i + 1), about: format!("{about}, {state}"), events: if how == Open { "note 46" } else { "note 42" }, p: preset(changes), hits: vec![at(0., 1., how)] });
+            list.push(Take { file: format!("hat-{}-{title}-{state}.wav", i + 1), about: format!("{about}, {state}"), events: if how == Open { "note 46" } else { "note 42" }, p: preset(Kit::Hat, changes), hits: vec![at(0., 1., how)] });
         }
     }
     for pedal in [0., 0.25, 0.5, 0.75, 1.] {
-        list.push(Take { file: format!("pedal-{pedal:.2}.wav"), about: "start preset, pedal series".into(), events: "one hit, openness from the knob", p: preset(&[("pedal", pedal)]), hits: vec![at(0., 1., Knob)] });
+        list.push(Take { file: format!("pedal-{pedal:.2}.wav"), about: "start preset, pedal series".into(), events: "one hit, openness from the knob", p: preset(Kit::Hat, &[("pedal", pedal)]), hits: vec![at(0., 1., Knob)] });
     }
     // A longer decay leaves enough sound to choke.
     const RINGING: &[(&str, f32)] = &[("decay", 1200.)];
-    list.push(Take { file: "choke-closed.wav".into(), about: "open hat closed by a closed hit".into(), events: "note 46 at 0 ms, note 42 at 300 ms", p: preset(RINGING), hits: vec![at(0., 1., Open), at(0.3, 0.8, Closed)] });
-    list.push(Take { file: "choke-pedal.wav".into(), about: "open hat closed by the pedal".into(), events: "note 46 at 0 ms, note 44 at 300 ms", p: preset(RINGING), hits: vec![at(0., 1., Open), at(0.3, 0.8, Pedal)] });
+    list.push(Take { file: "choke-closed.wav".into(), about: "open hat closed by a closed hit".into(), events: "note 46 at 0 ms, note 42 at 300 ms", p: preset(Kit::Hat, RINGING), hits: vec![at(0., 1., Open), at(0.3, 0.8, Closed)] });
+    list.push(Take { file: "choke-pedal.wav".into(), about: "open hat closed by the pedal".into(), events: "note 46 at 0 ms, note 44 at 300 ms", p: preset(Kit::Hat, RINGING), hits: vec![at(0., 1., Open), at(0.3, 0.8, Pedal)] });
     for vary in [0., 0.3] {
-        list.push(Take { file: format!("pattern-vary-{vary}.wav"), about: "two bars of sixteenths at 122 BPM".into(), events: "note 46 on every third sixteenth of a beat, note 42 elsewhere", p: preset(&[("vary", vary)]), hits: pattern() });
+        list.push(Take { file: format!("pattern-vary-{vary}.wav"), about: "two bars of sixteenths at 122 BPM".into(), events: "note 46 on every third sixteenth of a beat, note 42 elsewhere", p: preset(Kit::Hat, &[("vary", vary)]), hits: pattern() });
     }
     list
 }
 
-fn audition(dir: &Path, rate: u32) -> Result<()> {
+/// Two bars of eighths: accents on the bell between the beats.
+fn ride_pattern() -> Vec<Hit> {
+    const BAR: [f32; 8] = [0.75, 0.9, 0.6, 0.95, 0.7, 0.9, 0.6, 1.];
+    (0..16)
+        .map(|i| {
+            let how = match i % 4 {
+                3 => Articulation::Bell,
+                _ => Articulation::Knob,
+            };
+            at(i as f64 * 60. / BPM / 2., BAR[i % 8], how)
+        })
+        .collect()
+}
+/// Two bars of growing sixteenths, one second of ringing, then a hand on the edge.
+fn roll() -> Vec<Hit> {
+    let step = 60. / BPM / 4.;
+    let mut hits: Vec<_> = (0..33)
+        .map(|i| {
+            at(
+                i as f64 * step,
+                0.12 + 0.88 * (i as f32 / 32.).powi(2),
+                Articulation::Knob,
+            )
+        })
+        .collect();
+    hits.push(at(32. * step + 1., 0.01, Articulation::Pedal));
+    hits
+}
+#[rustfmt::skip]
+fn cymbals() -> Vec<Take> {
+    type Sound = (&'static str, &'static str, &'static [(&'static str, f32)]);
+    const CRASHES: [Sound; 6] = [
+        ("start", "CRASH button", &[]),
+        ("small", "small and fast", &[("size", 0.4), ("tune", 4.), ("decay", 2600.), ("swell", 18.), ("lowcut", 500.), ("density", 0.7)]),
+        ("dark", "large, dark, slow", &[("size", 1.), ("tune", -4.), ("color", -0.35), ("swell", 90.), ("noise", 0.05), ("decay", 6000.), ("lowcut", 150.)]),
+        ("bright", "bright and noisy", &[("color", 0.6), ("noise", 0.5), ("bloom", 1.), ("swell", 25.), ("lowcut", 700.), ("spread", 0.7)]),
+        ("driven", "heavy saturation", &[("drive", 18.), ("bloom", 0.6), ("decay", 3000.), ("spread", 0.4)]),
+        ("china", "sparse, irregular, short", &[("density", 0.35), ("size", 0.55), ("tune", 2.), ("decay", 1500.), ("damp", 0.15), ("drive", 10.), ("swell", 12.), ("lowcut", 600.)]),
+    ];
+    const RIDES: [Sound; 6] = [
+        ("start", "RIDE button", &[]),
+        ("dry", "short, stick in front", &[("decay", 1300.), ("damp", 0.6), ("stick", 1.6), ("bloom", 0.1), ("lowcut", 700.)]),
+        ("wash", "long wash behind the stick", &[("bloom", 0.5), ("density", 0.9), ("decay", 4500.), ("swell", 60.), ("spread", 0.6)]),
+        ("ping", "high, few modes, bright", &[("size", 0.25), ("density", 0.2), ("tune", 5.), ("color", 0.5), ("bell", 0.4), ("lowcut", 900.)]),
+        ("dark", "large and dark", &[("size", 0.9), ("tune", -3.), ("color", -0.4), ("bloom", 0.3), ("stick", 0.8), ("lowcut", 250.)]),
+        ("techno", "thin, driven, for busy patterns", &[("lowcut", 2500.), ("drive", 12.), ("decay", 1800.), ("color", 0.3), ("bloom", 0.35), ("density", 0.7)]),
+    ];
+    use Articulation::Knob;
+    let one = |velocity| vec![at(0., velocity, Knob)];
+    let mut list = Vec::new();
+    for (kind, kit, sounds) in [("crash", Kit::Crash, CRASHES), ("ride", Kit::Ride, RIDES)] {
+        for (i, (title, about, changes)) in sounds.into_iter().enumerate() {
+            list.push(Take { file: format!("{kind}-{}-{title}.wav", i + 1), about: about.into(), events: "one hit", p: preset(kit, changes), hits: one(1.) });
+        }
+    }
+    for bloom in [0., 0.25, 0.5, 0.75, 1.] {
+        list.push(Take { file: format!("bloom-{bloom:.2}.wav"), about: "CRASH button, bloom series".into(), events: "one hit", p: preset(Kit::Crash, &[("bloom", bloom)]), hits: one(1.) });
+    }
+    for velocity in [0.2, 0.5, 0.8, 1.] {
+        list.push(Take { file: format!("velocity-{velocity:.1}.wav"), about: format!("CRASH button at velocity {velocity}"), events: "one hit", p: preset(Kit::Crash, &[]), hits: one(velocity) });
+    }
+    list.push(Take { file: "crash-roll-choke.wav".into(), about: "growing roll, then a hand on the edge".into(), events: "33 sixteenths at 122 BPM, velocity 0.12 to 1; note 44 at velocity 0.01 one second later", p: preset(Kit::Crash, &[]), hits: roll() });
+    list.push(Take { file: "ride-pattern.wav".into(), about: "two bars of eighths at 122 BPM".into(), events: "note 53 (bell) on every fourth eighth, knob hits elsewhere", p: preset(Kit::Ride, &[]), hits: ride_pattern() });
+    list
+}
+
+fn audition(cymbal: bool, dir: &Path, rate: u32) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     let mut index = File::create_new(dir.join("INDEX.md"))
         .map_err(|e| format!("{}: {e}", dir.join("INDEX.md").display()))?;
     let mut text = format!(
-        "# Phosphor Metal audition: hats\n\n\
+        "# Phosphor Metal audition: {}\n\n\
          Stereo 32-bit float WAV, {rate} Hz, seed {SEED}. Options show the difference from the \
          start preset.\nPeak and RMS are measurements, not a judgement of the sound.\n\n\
          | File | What it is | Events | Options | Peak dBFS | RMS dBFS | Length ms |\n\
-         |---|---|---|---|---:|---:|---:|\n"
+         |---|---|---|---|---:|---:|---:|\n",
+        if cymbal { "cymbals" } else { "hats" }
     );
-    let list = hats();
+    let list = if cymbal { cymbals() } else { hats() };
     for t in &list {
         let audio = render(&mut Voice::new(rate, SEED)?, &t.p, &t.hits, rate)?;
         save(&dir.join(&t.file), &audio, rate)?;
@@ -192,14 +261,21 @@ fn audition(dir: &Path, rate: u32) -> Result<()> {
             audio[0].len() as f32 * 1000. / rate as f32,
         )?;
     }
-    let bar: Vec<_> = pattern()[..16]
-        .iter()
-        .map(|h| h.velocity.to_string())
-        .collect();
+    let (bar, note) = if cymbal {
+        (
+            &ride_pattern()[..8],
+            "The roll starts with the CRASH button.",
+        )
+    } else {
+        (
+            &pattern()[..16],
+            "Single hits use velocity 1, both closing hits 0.8.",
+        )
+    };
+    let bar: Vec<_> = bar.iter().map(|h| h.velocity.to_string()).collect();
     writeln!(
         text,
-        "\nPattern velocities, one bar, played twice: {}.\nSingle hits use velocity 1, both \
-         closing hits 0.8.\n\nStart values:\n",
+        "\nPattern velocities, one bar, played twice: {}.\n{note}\n\nStart values:\n",
         bar.join(" ")
     )?;
     for s in SPECS {
@@ -217,11 +293,16 @@ fn run() -> Result<()> {
         println!("{}", help());
         return Ok(());
     }
+    let mut cymbal = false;
     let synth = match cmd.as_str() {
         "synth" => true,
         "audition" => match args.next().as_deref() {
             Some("hats") => false,
-            _ => return Err("audition needs a set: hats".into()),
+            Some("cymbals") => {
+                cymbal = true;
+                false
+            }
+            _ => return Err("audition needs a set: hats or cymbals".into()),
         },
         _ => return Err(help().into()),
     };
@@ -234,6 +315,12 @@ fn run() -> Result<()> {
             "--rate" => rate = v.parse()?,
             "--velocity" if synth => velocity = v.parse()?,
             "--seed" if synth => seed = v.parse()?,
+            "--kit" if synth => p.apply(match v.to_lowercase().as_str() {
+                "hat" => Kit::Hat,
+                "ride" => Kit::Ride,
+                "crash" => Kit::Crash,
+                _ => return Err("kit must be hat, ride or crash".into()),
+            }),
             "--model" if synth => {
                 let v = v.to_lowercase();
                 p.model = Model::ALL
@@ -257,7 +344,7 @@ fn run() -> Result<()> {
         }
     }
     if !synth {
-        return audition(&out, rate);
+        return audition(cymbal, &out, rate);
     }
     let hits = [at(0., velocity, Articulation::Knob)];
     let audio = render(&mut Voice::new(rate, seed)?, &p, &hits, rate)?;

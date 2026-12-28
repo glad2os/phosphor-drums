@@ -1,13 +1,18 @@
 //! Stereo metal voice: hi-hats, rides and crashes.
 //! `Voice` never allocates after construction.
+mod bloom;
 mod decimate;
 mod filter;
 mod osc;
-use decimate::Decimator;
-pub use decimate::LATENCY;
+mod plate;
+use bloom::{Bloom, STEP};
+use decimate::{DOWN, Decimator, UP, Upsampler};
 use filter::{Svf, Tilt, Tuning};
 use phosphor_core::{clip, db};
 use std::f32::consts::TAU;
+
+/// Delay of the output in host samples, equal for every model and quality.
+pub const LATENCY: usize = UP + DOWN;
 
 /// Tone source of the metal layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,6 +80,29 @@ macro_rules! params {
 }
 // Generated from plugin/Parameters.def.
 include!(concat!(env!("OUT_DIR"), "/params.rs"));
+
+/// Starting points for the three kinds of cymbal. Every other control stays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kit {
+    Hat,
+    Ride,
+    Crash,
+}
+impl Params {
+    #[rustfmt::skip]
+    pub fn apply(&mut self, kit: Kit) {
+        let (model, values) = match kit {
+            Kit::Hat => (Model::M808, [0.1, 1., 0.15, 0.4, 0., 0., 450., 0., 30., 6000.]),
+            Kit::Ride => (Model::Plate, [0.6, 0.5, 0.05, 1., 0.25, 1., 3000., 0.2, 25., 400.]),
+            Kit::Crash => (Model::Plate, [0.9, 0.9, 0.2, 0.5, 0., 1., 4500., 0.8, 45., 250.]),
+        };
+        self.model = model;
+        [
+            self.size, self.density, self.noise, self.stick, self.bell,
+            self.pedal, self.decay, self.bloom, self.swell, self.lowcut,
+        ] = values;
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct Rng(u32);
@@ -206,6 +234,7 @@ struct Side {
     noise: Svf,
     tilt: Tilt,
     cut: [Svf; 2],
+    up: Upsampler,
     down: Decimator,
 }
 impl Side {
@@ -215,6 +244,7 @@ impl Side {
             noise: Default::default(),
             tilt: Default::default(),
             cut: Default::default(),
+            up: Upsampler::new(),
             down: Decimator::new(),
         }
     }
@@ -223,7 +253,23 @@ impl Side {
         self.noise = Default::default();
         self.tilt.clear();
         self.cut = Default::default();
+        self.up.clear();
         self.down.clear();
+    }
+}
+
+/// Stereo delay that makes the latency of all signal paths equal.
+struct Delay {
+    buffer: [[f32; 2]; LATENCY],
+    at: usize,
+}
+impl Delay {
+    #[inline]
+    fn next(&mut self, x: [f32; 2], samples: usize) -> [f32; 2] {
+        let y = self.buffer[(self.at + LATENCY - samples) % LATENCY];
+        self.buffer[self.at] = x;
+        self.at = (self.at + 1) % LATENCY;
+        y
     }
 }
 /// Filter settings shared by both channels.
@@ -238,13 +284,18 @@ struct Shape {
 const METAL_LEVEL: f32 = 2.;
 const NOISE_LEVEL: f32 = 1.;
 const STICK_LEVEL: f32 = 1.3;
+const PLATE_LEVEL: f32 = 0.4;
+const BELL_LEVEL: f32 = 0.5;
+/// Bloom: gain for a unit of low energy, and the limit of this gain.
+const BLOOM_LEVEL: f32 = 14.;
+const BLOOM_LIMIT: f32 = 2.5;
 /// A voice stops this long after its last hit, in seconds.
 const LONGEST: f32 = 12.;
 /// Fade at the end of a voice, in seconds.
 const END: f32 = 0.005;
 
 /// Controls that later versions will use. They must stay at the start value.
-const PENDING: [&str; 6] = ["bell", "bloom", "swell", "crush", "highcut", "room"];
+const PENDING: [&str; 3] = ["crush", "highcut", "room"];
 
 pub struct Voice {
     rate: f32,
@@ -252,7 +303,20 @@ pub struct Voice {
     count: u64,
     solo: u32,
     rng: Rng,
+    model: Model,
     bank: osc::Bank,
+    plate: Box<plate::Plate>,
+    dome: plate::Dome,
+    bloom: Bloom,
+    /// Amount of bloom, its current gain and the change per host sample.
+    amount: f32,
+    surge: f32,
+    slope: f32,
+    /// Host samples since `reset`: control updates do not depend on blocks.
+    clock: usize,
+    delay: Delay,
+    /// The saturation of the plate is running, it is bypassed without drive.
+    hot: bool,
     env: [Env; 2],
     stick: Stick,
     sides: [Side; 2],
@@ -281,7 +345,20 @@ impl Voice {
             count: 0,
             solo: 0,
             rng: Rng::new(seed),
+            model: Model::M808,
             bank: Default::default(),
+            plate: Box::new(plate::Plate::new()),
+            dome: Default::default(),
+            bloom: Default::default(),
+            amount: 0.,
+            surge: 0.,
+            slope: 0.,
+            clock: 0,
+            delay: Delay {
+                buffer: [[0.; 2]; LATENCY],
+                at: 0,
+            },
+            hot: false,
             env: Default::default(),
             stick: Default::default(),
             sides: [Side::new(), Side::new()],
@@ -313,12 +390,19 @@ impl Voice {
         self.count = 0;
         self.left = 0;
         self.open = 0.;
+        self.clock = 0;
         self.bank.reset(&mut Rng::new(!self.seed));
         self.clear();
     }
     fn clear(&mut self) {
         self.env = Default::default();
         self.stick = Default::default();
+        self.plate.clear();
+        self.dome = Default::default();
+        self.bloom.clear();
+        (self.surge, self.slope) = (0., 0.);
+        self.delay.buffer.fill([0.; 2]);
+        self.hot = false;
         self.sides.iter_mut().for_each(Side::clear);
     }
     /// Start a hit over the current tail. Returns the remaining length in samples.
@@ -333,17 +417,22 @@ impl Voice {
         if !(0.0..=1.).contains(&velocity) {
             return Err("velocity must be 0..1");
         }
-        if p.model != Model::M808 {
-            return Err("this model is not available yet, use 808");
-        }
-        if how == Articulation::Bell {
-            return Err("the bell is not available yet");
+        if !matches!(p.model, Model::M808 | Model::Plate) {
+            return Err("this model is not available yet, use 808 or plate");
         }
         for s in SPECS {
             if PENDING.contains(&s.id) && p.get(s.id) != Some(s.start) {
-                return Err("bell, bloom, swell, crush, highcut and room are not available yet");
+                return Err("crush, highcut and room are not available yet");
             }
         }
+        if self.left > 0 && self.model != p.model {
+            // Another source: fade the old one in 1 ms.
+            self.tail = self.last;
+            self.fade = 1.;
+            self.left = 0;
+        }
+        self.model = p.model;
+        let plate = p.model == Model::Plate;
         let fresh = self.left == 0;
         if fresh {
             // Silent residue of the last hit must not colour the next one.
@@ -361,7 +450,8 @@ impl Voice {
             std::array::from_fn(|i| (2. + 4. * p.density - i as f32).clamp(0., 1.) * db(vary(3.)));
 
         self.factor = 1 << p.quality as u32;
-        let rate = self.rate * self.factor as f32;
+        // The modes are linear and run at the host rate, with all other layers.
+        let rate = self.rate * if plate { 1. } else { self.factor as f32 };
         self.glide = 1. - (-1000. / rate).exp();
         self.rise = 1. - (-1. / (0.00015 * rate)).exp();
         self.noise = (rate / 48000.).sqrt();
@@ -385,16 +475,22 @@ impl Voice {
 
         // Pedal.
         let open = match how {
-            Articulation::Knob => p.pedal,
+            Articulation::Knob | Articulation::Bell => p.pedal,
             Articulation::Open => 1.,
             _ => 0.,
         };
         let foot = how == Articulation::Pedal;
-        let times = bands.map(|hz| {
-            let full = p.decay * 0.001 * p.size.exp2() * (1. + hz / 4000.).powf(-1.5 * p.damp);
-            let closed = (0.12 - 0.105 * p.choke).min(full);
+        let closed = 0.12 - 0.105 * p.choke;
+        let full = |hz: f32, damp: f32| {
+            p.decay * 0.001 * p.size.exp2() * (1. + hz / 4000.).powf(-damp * p.damp)
+        };
+        let pedal = |full: f32| {
+            let closed = closed.min(full);
             closed * (full / closed).powf(open)
-        });
+        };
+        // The top of a plate dies much faster than its bottom.
+        let damping = if plate { 4. } else { 1.5 };
+        let times = bands.map(|hz| pedal(full(hz, damping)));
         let force = |power: f32| velocity.max(1e-3).powf(power * p.accent / 0.6);
         let hit = force(1.) * level;
         let gains = if foot {
@@ -408,6 +504,44 @@ impl Voice {
             env.hit(gain);
             env.decay(t60, rate);
         }
+        // Closing also takes the energy that waits in the bloom, twice as fast
+        // as the level.
+        let low = full(1200., 1.5);
+        self.bloom.tune(
+            p.swell * 0.001,
+            0.5 / (1. / pedal(low) - 1. / low + 1e-6),
+            self.rate,
+        );
+        self.amount = BLOOM_LEVEL * p.bloom * p.bloom;
+        if plate {
+            let strike = plate::Strike {
+                size: p.size,
+                density: p.density,
+                clang: p.clang,
+                pitch: (p.tune / 12. + cents / 1200.).exp2(),
+                gain: if foot { gains[1] } else { hit },
+                dark: 0.5 * p.accent * (1. - velocity),
+                scatter: 6. * p.vary,
+                foot,
+            };
+            // The low modes lose the energy that they give to the bloom.
+            let given = p.bloom * p.bloom / (0.5 + 0.008 * p.swell);
+            self.plate.hit(&strike, rate, closed, &mut random, |hz| {
+                let full = full(hz, damping);
+                pedal(full / (1. + full * given / (1. + (hz / 1200.).powi(4))))
+            });
+        }
+        let bell = if how == Articulation::Bell {
+            1.
+        } else {
+            p.bell
+        };
+        self.dome.hit(
+            if foot { 0. } else { BELL_LEVEL * bell * hit },
+            (p.tune / 12. + cents / 1200. + 0.5 * (0.6 - p.size)).exp2(),
+            rate,
+            |hz| pedal(1.5 * full(hz, 1.)),
+        );
         self.open = open;
         if !foot {
             self.stick.hit(p.stick * force(1.5) * level, velocity, rate);
@@ -421,7 +555,8 @@ impl Voice {
             self.goal[LEFT + i] = w * norm * l;
             self.goal[RIGHT + i] = w * norm * r;
         }
-        self.goal[METAL_GAIN] = METAL_LEVEL * audible(METAL);
+        let metal = if plate { PLATE_LEVEL } else { METAL_LEVEL };
+        self.goal[METAL_GAIN] = metal * audible(METAL);
         self.goal[NOISE_GAIN] = NOISE_LEVEL * p.noise * audible(NOISE);
         self.goal[STICK_GAIN] = STICK_LEVEL * audible(STICK);
         self.goal[NOISE_MID] = (1. + p.spread * p.spread).sqrt().recip();
@@ -441,6 +576,12 @@ impl Voice {
             .zip(times)
             .map(|(env, t60)| env.left(t60, 0.4 * p.drive + 12.))
             .fold(0.006, f32::max);
+        let depth = 80. + 0.4 * p.drive + 12.;
+        let mut slowest = slowest.max(self.dome.left(depth) / rate);
+        if plate {
+            let bloom = if p.bloom > 0. { BLOOM_LIMIT } else { 0. };
+            slowest = slowest.max(self.plate.left(depth, bloom) / rate);
+        }
         self.left = (slowest.min(LONGEST) * self.rate) as usize + LATENCY;
         Ok(self.left)
     }
@@ -462,6 +603,7 @@ impl Voice {
             } else {
                 self.bank.skip(self.factor);
             }
+            self.clock = self.clock.wrapping_add(1);
             if self.fade > 0. {
                 for (y, tail) in y.iter_mut().zip(self.tail) {
                     *y += tail * self.fade;
@@ -473,41 +615,114 @@ impl Voice {
         }
     }
     fn next(&mut self) -> [f32; 2] {
-        let mut inner = [[0.; 2]; 4];
-        for frame in &mut inner[..self.factor] {
-            for (v, goal) in self.mix.iter_mut().zip(self.goal) {
-                *v += self.glide * (goal - *v);
-            }
-            let m = &self.mix;
-            let tones = self.bank.next();
-            let env = self.env.each_mut().map(|e| e.next(self.rise));
-            let noise = [self.rng.next(), self.rng.next()].map(|v| v * self.noise);
-            let stick = self.stick.next(self.rng.next()) * m[STICK_GAIN];
-            for (channel, side) in self.sides.iter_mut().enumerate() {
-                let (at, sign) = [(LEFT, 1.), (RIGHT, -1.)][channel];
-                let tone: f32 = tones.iter().zip(&m[at..]).map(|(t, g)| t * g).sum();
-                let low = side.bands[0].band(tone, &self.shape.bands[0]) * env[0];
-                let high = side.bands[1].band(tone, &self.shape.bands[1]) * env[1];
-                let hiss = m[NOISE_MID] * noise[0] + sign * m[NOISE_SIDE] * noise[1];
-                let hiss = side.noise.band(hiss, &self.shape.noise) * env[1];
-                let x = side
-                    .tilt
-                    .next(m[METAL_GAIN] * (0.7 * low + high) + m[NOISE_GAIN] * hiss);
-                let x = side.cut[0].high(x + stick, &self.shape.cut[0]);
-                let x = side.cut[1].high(x, &self.shape.cut[1]);
-                let hot = clip(x * m[GAIN]) * m[MAKEUP];
-                frame[channel] = x + m[WET] * (hot - x);
-            }
+        let plate = self.model == Model::Plate;
+        if self.clock.is_multiple_of(STEP) {
+            let low = if plate {
+                self.plate.energy().0
+            } else {
+                self.env[0].level * self.env[0].level
+            };
+            let gain = self.amount * self.bloom.next(low);
+            let gain = gain / (1. + gain / BLOOM_LIMIT);
+            self.slope = (gain - self.surge) / STEP as f32;
         }
+        self.surge += self.slope;
+        let y = if plate {
+            self.struck()
+        } else {
+            self.electric()
+        };
         let output = self.mix[OUTPUT];
-        std::array::from_fn(|c| {
-            let y = self.sides[c].down.next(&inner.map(|v| v[c]), self.factor) * output;
-            // Round off peaks close to full scale.
+        // Round off peaks close to full scale.
+        let y = y.map(|y| y * output).map(|y| {
             if y.abs() > 0.9 {
                 y.signum() * (0.9 + 0.09 * clip((y.abs() - 0.9) / 0.09))
             } else {
                 y
             }
+        });
+        // The plate has already passed through the delay.
+        if plate { y } else { self.delay.next(y, UP) }
+    }
+    fn glide(&mut self) {
+        for (v, goal) in self.mix.iter_mut().zip(self.goal) {
+            *v += self.glide * (goal - *v);
+        }
+    }
+    /// Oscillators at the internal rate, `UP` samples ahead of the plate.
+    fn electric(&mut self) -> [f32; 2] {
+        let mut inner = [[0.; 2]; 4];
+        for frame in &mut inner[..self.factor] {
+            self.glide();
+            let tones = self.bank.next();
+            let env = self.env.each_mut().map(|e| e.next(self.rise));
+            let env = [env[0], env[1] * (1. + self.surge)];
+            let bell = self.dome.next();
+            let mut metal = [0.; 2];
+            for (channel, side) in self.sides.iter_mut().enumerate() {
+                let gains = &self.mix[[LEFT, RIGHT][channel]..];
+                let tone: f32 = tones.iter().zip(gains).map(|(t, g)| t * g).sum();
+                let low = side.bands[0].band(tone, &self.shape.bands[0]) * env[0];
+                let high = side.bands[1].band(tone, &self.shape.bands[1]) * env[1];
+                metal[channel] = 0.7 * low + high + bell;
+            }
+            let x = self.layers(metal, env[1]);
+            let m = &self.mix;
+            *frame = x.map(|x| x + m[WET] * (clip(x * m[GAIN]) * m[MAKEUP] - x));
+        }
+        std::array::from_fn(|c| self.sides[c].down.next(&inner.map(|v| v[c]), self.factor))
+    }
+    /// Modes at the host rate. Only the saturation runs at the internal rate.
+    fn struck(&mut self) -> [f32; 2] {
+        self.glide();
+        // Unit power of the noise that carries the bloom.
+        let noise = 3f32.sqrt() * self.surge * self.rng.next();
+        let [middle, side] = self.plate.next(noise);
+        let side = side * self.mix[NOISE_SIDE];
+        let middle = middle * self.mix[NOISE_MID] + self.dome.next();
+        self.env[0].next(self.rise);
+        let hiss = self.env[1].next(self.rise);
+        let x = self.layers([middle + side, middle - side], hiss);
+        let dry = self.delay.next(x, LATENCY);
+        let wet = self.mix[WET];
+        if self.goal[WET] == 0. && wet < 1e-4 {
+            self.hot = false;
+            return dry;
+        }
+        if !self.hot {
+            self.hot = true;
+            for side in &mut self.sides {
+                side.up.clear();
+                side.down.clear();
+            }
+        }
+        let (gain, makeup) = (self.mix[GAIN], self.mix[MAKEUP]);
+        std::array::from_fn(|c| {
+            let side = &mut self.sides[c];
+            let hot = side
+                .up
+                .next(x[c], self.factor)
+                .map(|x| clip(x * gain) * makeup);
+            let hot = side.down.next(&hot, self.factor);
+            dry[c] + wet * (hot - dry[c])
+        })
+    }
+    /// Add noise and stick to the metal and apply the filters before the drive.
+    #[inline]
+    fn layers(&mut self, metal: [f32; 2], env: f32) -> [f32; 2] {
+        let m = &self.mix;
+        let noise = [self.rng.next(), self.rng.next()].map(|v| v * self.noise);
+        let stick = self.stick.next(self.rng.next()) * m[STICK_GAIN];
+        std::array::from_fn(|channel| {
+            let side = &mut self.sides[channel];
+            let sign = [1., -1.][channel];
+            let hiss = m[NOISE_MID] * noise[0] + sign * m[NOISE_SIDE] * noise[1];
+            let hiss = side.noise.band(hiss, &self.shape.noise) * env;
+            let x = side
+                .tilt
+                .next(m[METAL_GAIN] * metal[channel] + m[NOISE_GAIN] * hiss);
+            let x = side.cut[0].high(x + stick, &self.shape.cut[0]);
+            side.cut[1].high(x, &self.shape.cut[1])
         })
     }
 }
