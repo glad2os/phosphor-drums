@@ -1,4 +1,6 @@
 //! DSP and WAV helpers shared by the Phosphor instruments.
+mod room;
+pub use room::Room;
 use std::{error::Error, f64::consts::PI, io::Read};
 
 pub fn db(x: f32) -> f32 {
