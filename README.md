@@ -8,6 +8,8 @@ A monophonic kick drum synthesizer for macOS. Play it as a VST3 instrument or re
 
 **[VST3 guide in Russian](plugin/README.md)** · **[CLI reference in Russian](docs/CLI.ru.md)** · **[Builds](https://github.com/glad2os/phosphor-kick/actions/workflows/ci.yml)**
 
+Looking for a snare? **[Phosphor Snare](snare/README.md)** lives in the same repository and shares the look and the build tools.
+
 ## Play a kick
 
 1. Build the plug-in below or download the **Phosphor-Kick-macOS-arm64** artifact from a successful macOS CI run. Extract the artifact and the ZIP inside it.
