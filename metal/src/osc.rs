@@ -1,4 +1,4 @@
-//! Free-running oscillators of the 808 and RING models.
+//! Free-running oscillators of the 808 and CROSS models.
 use crate::Rng;
 use std::f32::consts::TAU;
 
@@ -12,15 +12,15 @@ const HARMONIC: [f32; COUNT] = [615.9, 821.2, 205.3, 513.25, 410.6, 307.95];
 /// Stereo place at full spread, -1..1.
 const PAN: [f32; COUNT] = [-0.6, 0.6, 0.15, 0.85, -0.9, -0.1];
 
-/// RING: three pairs of a sine and a square. Without clang all are multiples
+/// CROSS: three pairs of a sine and a square. Without clang all are multiples
 /// of 265 Hz, and so are the sums and differences.
-const RING_HARMONIC: [f32; COUNT] = [6360., 1060., 4770., 795., 3180., 530.];
-const RING_DETUNED: [f32; COUNT] = [6143., 1187., 4591., 823., 3017., 541.];
+const CROSS_HARMONIC: [f32; COUNT] = [6360., 1060., 4770., 795., 3180., 530.];
+const CROSS_DETUNED: [f32; COUNT] = [6143., 1187., 4591., 823., 3017., 541.];
 
 /// Frequency of one oscillator before tuning.
-pub fn hz(index: usize, clang: f32, ring: bool) -> f32 {
-    let (from, to) = if ring {
-        (RING_HARMONIC, RING_DETUNED)
+pub fn hz(index: usize, clang: f32, cross: bool) -> f32 {
+    let (from, to) = if cross {
+        (CROSS_HARMONIC, CROSS_DETUNED)
     } else {
         (HARMONIC, DETUNED)
     };
@@ -80,7 +80,7 @@ impl Bank {
     }
     /// Products of the three pairs, in the first three places.
     #[inline]
-    pub fn next_ring(&mut self) -> [f32; COUNT] {
+    pub fn next_cross(&mut self) -> [f32; COUNT] {
         let mut y = [0.; COUNT];
         for (i, y) in y[..COUNT / 2].iter_mut().enumerate() {
             let sine = (TAU * self.phase[2 * i]).sin();

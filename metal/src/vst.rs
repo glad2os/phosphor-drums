@@ -140,7 +140,8 @@ mod tests {
         };
         macro_rules! copy { ($($id:ident)*) => { $(h.$id = p.$id;)* } }
         copy!(size tune density clang noise color stick bell pedal decay damp bloom swell
-            choke accent vary drive crush lowcut highcut room spread quality output);
+            choke accent vary drive crush lowcut highcut room spread quality output
+            ring ringhz ringsweep ringfall ringown);
         h
     }
 

@@ -18,7 +18,7 @@ metal bench
 Output is stereo 32-bit float WAV. Existing files are protected.
 Options:
   --kit hat|ride|crash (starting point, later options change it)
-  --model 808|ring|plate (wav is not available yet)
+  --model 808|cross|plate (wav is not available yet)
   --velocity 0..1 (default 1) --seed INTEGER (default 1)
   --rate 32000..384000 (default 48000)";
 
@@ -37,7 +37,7 @@ fn help() -> String {
 fn name(model: Model) -> &'static str {
     match model {
         Model::M808 => "808",
-        Model::Ring => "ring",
+        Model::Cross => "cross",
         Model::Plate => "plate",
         Model::Wav => "wav",
     }
@@ -155,6 +155,21 @@ fn hats() -> Vec<Take> {
     for pedal in [0., 0.25, 0.5, 0.75, 1.] {
         list.push(Take { file: format!("pedal-{pedal:.2}.wav"), about: "start preset, pedal series".into(), events: "one hit, openness from the knob", p: preset(Kit::Hat, &[("pedal", pedal)]), hits: vec![at(0., 1., Knob)] });
     }
+    const RINGS: [Sound; 4] = [
+        ("clang", "ring modulation, fixed carrier", CLANG),
+        ("zap", "ring modulation, falling carrier", &[("ring", 0.9), ("ringhz", 900.), ("ringsweep", 30.), ("ringfall", 60.), ("lowcut", 2500.)]),
+        ("growl", "ring modulation, low rising carrier", &[("ring", 1.), ("ringhz", 140.), ("ringsweep", -12.), ("ringfall", 120.), ("lowcut", 3000.)]),
+        ("own", "the metal modulates itself", &[("ring", 1.), ("ringhz", 1000.), ("ringfall", 50.), ("ringown", 1.), ("lowcut", 4000.)]),
+    ];
+    const CLANG: &[(&str, f32)] = &[("ring", 0.8), ("ringhz", 1370.), ("ringfall", 50.), ("lowcut", 3500.)];
+    for (title, about, changes) in RINGS {
+        list.push(Take { file: format!("ring-{title}.wav"), about: about.into(), events: "note 46", p: preset(Kit::Hat, changes), hits: vec![at(0., 1., Open)] });
+    }
+    for ring in [0., 0.25, 0.5, 0.75, 1.] {
+        let mut p = preset(Kit::Hat, CLANG);
+        p.ring = ring;
+        list.push(Take { file: format!("ring-series-{ring:.2}.wav"), about: "ring-clang, amount series".into(), events: "note 46", p, hits: vec![at(0., 1., Open)] });
+    }
     // A longer decay leaves enough sound to choke.
     const RINGING: &[(&str, f32)] = &[("decay", 1200.)];
     list.push(Take { file: "choke-closed.wav".into(), about: "open hat closed by a closed hit".into(), events: "note 46 at 0 ms, note 42 at 300 ms", p: preset(Kit::Hat, RINGING), hits: vec![at(0., 1., Open), at(0.3, 0.8, Closed)] });
@@ -218,6 +233,19 @@ fn cymbals() -> Vec<Take> {
     for (kind, kit, sounds) in [("crash", Kit::Crash, CRASHES), ("ride", Kit::Ride, RIDES)] {
         for (i, (title, about, changes)) in sounds.into_iter().enumerate() {
             list.push(Take { file: format!("{kind}-{}-{title}.wav", i + 1), about: about.into(), events: "one hit", p: preset(kit, changes), hits: one(1.) });
+        }
+    }
+    const CRASH_RINGS: [Sound; 2] = [
+        ("clang", "CRASH button, fixed carrier", &[("ring", 0.5), ("ringhz", 620.)]),
+        ("fall", "CRASH button, carrier falls three octaves", &[("ring", 0.8), ("ringhz", 300.), ("ringsweep", 36.), ("ringfall", 700.)]),
+    ];
+    const RIDE_RINGS: [Sound; 2] = [
+        ("bell", "RIDE button, high carrier", &[("ring", 0.4), ("ringhz", 2100.)]),
+        ("own", "RIDE button modulates itself", &[("ring", 0.7), ("ringown", 1.)]),
+    ];
+    for (kind, kit, sounds) in [("crash", Kit::Crash, CRASH_RINGS), ("ride", Kit::Ride, RIDE_RINGS)] {
+        for (title, about, changes) in sounds {
+            list.push(Take { file: format!("{kind}-ring-{title}.wav"), about: about.into(), events: "one hit", p: preset(kit, changes), hits: one(1.) });
         }
     }
     for bloom in [0., 0.25, 0.5, 0.75, 1.] {
@@ -299,12 +327,16 @@ fn bench() -> Result<()> {
     ];
     let mut effects = full.to_vec();
     effects.extend([("room", 1.), ("crush", 0.5), ("highcut", 9000.)]);
-    let mut ring = kit(
+    let mut cross = kit(
         Kit::Hat,
         &[("pedal", 1.), ("decay", 8000.), ("quality", 2.)],
     );
-    let hat = ring;
-    ring.model = Model::Ring;
+    let hat = cross;
+    cross.model = Model::Cross;
+    let ring = |mut p: Params| {
+        (p.ring, p.ringsweep, p.ringown) = (0.8, 24., 0.5);
+        p
+    };
     let cases = [
         ("PLATE, 150 modes, quality 2", kit(Kit::Crash, full), false),
         (
@@ -318,7 +350,13 @@ fn bench() -> Result<()> {
             true,
         ),
         ("808, quality 2", hat, false),
-        ("RING, quality 2", ring, false),
+        ("CROSS, quality 2", cross, false),
+        ("808 with RING, quality 2", ring(hat), false),
+        (
+            "PLATE with RING, quality 2",
+            ring(kit(Kit::Crash, full)),
+            false,
+        ),
     ];
     println!("Stereo, {RATE} Hz, blocks of 128 samples, median of 7 runs");
     for (about, p, moving) in cases {
@@ -389,7 +427,7 @@ fn run() -> Result<()> {
                 p.model = Model::ALL
                     .into_iter()
                     .find(|&m| name(m) == v)
-                    .ok_or("model must be 808, ring, plate or wav")?;
+                    .ok_or("model must be 808, cross, plate or wav")?;
             }
             _ => {
                 let id = key.strip_prefix("--").filter(|_| synth).unwrap_or("");

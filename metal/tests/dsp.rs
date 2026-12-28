@@ -1,7 +1,7 @@
 use metal::{Articulation, Kit, LATENCY, METAL, Model, NOISE, Params, SPECS, STICK, Voice};
 use std::{f32::consts::TAU, process::Command};
 
-const MODELS: [Model; 3] = [Model::M808, Model::Ring, Model::Plate];
+const MODELS: [Model; 3] = [Model::M808, Model::Cross, Model::Plate];
 use Articulation::{Bell, Closed, Knob, Open, Pedal};
 
 /// Render hits at the given sample positions until the voice ends.
@@ -72,7 +72,7 @@ fn steepest(x: &[f32]) -> f32 {
 
 #[test]
 fn controls_start_inside_their_ranges() {
-    assert_eq!(SPECS.len(), 24);
+    assert_eq!(SPECS.len(), 29);
     let mut p = Params::default();
     p.check().unwrap();
     for s in SPECS {
@@ -125,6 +125,9 @@ fn block_size_does_not_change_audio() {
             ("room", 0.3),
             ("crush", 0.3),
             ("highcut", 9000.),
+            ("ring", 0.6),
+            ("ringsweep", 12.),
+            ("ringown", 0.4),
         ]);
         p.model = model;
         let run = |chunk: usize| {
@@ -209,10 +212,10 @@ limits! {
     limits_808_48000 M808 48000
     limits_808_96000 M808 96000
     limits_808_192000 M808 192000
-    limits_ring_44100 Ring 44100
-    limits_ring_48000 Ring 48000
-    limits_ring_96000 Ring 96000
-    limits_ring_192000 Ring 192000
+    limits_cross_44100 Cross 44100
+    limits_cross_48000 Cross 48000
+    limits_cross_96000 Cross 96000
+    limits_cross_192000 Cross 192000
     limits_plate_44100 Plate 44100
     limits_plate_48000 Plate 48000
     limits_plate_96000 Plate 96000
@@ -239,8 +242,13 @@ fn seed_and_events_repeat_exactly() {
 fn metal_is_mono_without_spread() {
     for model in MODELS {
         for quality in [0., 1., 2.] {
-            let base = [("bloom", 0.5), ("bell", 0.5), ("quality", quality)];
-            let mut p = with(&base);
+            let mut p = with(&[
+                ("bloom", 0.5),
+                ("bell", 0.5),
+                ("quality", quality),
+                ("ring", 0.35 * quality),
+                ("ringown", 0.3),
+            ]);
             p.model = model;
             p.spread = 0.;
             let [l, r] = one(&p, 1., Open, 48000, METAL);
@@ -285,12 +293,15 @@ fn every_control_changes_the_sound() {
             model,
             ..with(&base)
         };
-        every_control(base);
+        every_control(base, |id| !id.starts_with("ring") || id == "ring");
+        // These four need the ring modulation, and the fall needs a sweep.
+        let ringing = change(base, &[("ring", 0.7), ("ringsweep", 12.), ("ringown", 0.3)]);
+        every_control(ringing, |id| id.starts_with("ring"));
     }
 }
-fn every_control(base: Params) {
+fn every_control(base: Params, chosen: impl Fn(&str) -> bool) {
     let start = one(&base, 0.7, Knob, 48000, 0);
-    for s in SPECS {
+    for s in SPECS.iter().filter(|s| chosen(s.id)) {
         for v in [s.min, s.max] {
             let mut p = base;
             if p.get(s.id) == Some(v) {
@@ -382,7 +393,7 @@ fn closing_the_crash_does_not_jump() {
 #[test]
 fn repeated_hits_differ_without_vary() {
     // Only the metal: its phases go on between the hits, even through silence.
-    for model in [Model::M808, Model::Ring] {
+    for model in [Model::M808, Model::Cross] {
         let mut p = with(&[("vary", 0.)]);
         p.model = model;
         let mut v = Voice::new(48000, 1).unwrap();
@@ -413,12 +424,121 @@ fn effects_reach_the_output() {
         // Values just inside the range are close to the bypass.
         let near = one(&change(base, &[("highcut", 19990.)]), 1., Knob, 48000, 0);
         assert!((rms_db(&near[0]) - rms_db(&dry[0])).abs() < 1.);
-        for (id, v) in [("crush", 0.01), ("room", 0.01)] {
+        for (id, v) in [("crush", 0.01), ("room", 0.01), ("ring", 0.01)] {
             let near = one(&change(base, &[(id, v)]), 1., Knob, 48000, 0);
             let error: Vec<_> = dry[0].iter().zip(&near[0]).map(|(a, b)| a - b).collect();
             let ratio = rms_db(&error) - rms_db(&dry[0]);
             println!("{model:?} {id} {v}: change {ratio:.1} dB");
             assert!(ratio < -10., "{model:?} {id}: {ratio}");
+        }
+    }
+}
+
+/// Share of the energy below 5 kHz, from the spectrum of the first 340 ms.
+fn low_share(x: &[f32]) -> f32 {
+    let n = 16384;
+    let (mut low, mut all) = (0., 0.);
+    // Every third bin is enough for a share.
+    for k in (1..n / 2).step_by(3) {
+        let turn = TAU * k as f32 / n as f32;
+        let (s, c) = turn.sin_cos();
+        let (mut re, mut im, mut wr, mut wi) = (0., 0., 1., 0.);
+        for v in &x[..n] {
+            re += v * wr;
+            im += v * wi;
+            (wr, wi) = (wr * c - wi * s, wr * s + wi * c);
+        }
+        let power = re * re + im * im;
+        all += power;
+        if k * 48000 / n < 5000 {
+            low += power;
+        }
+    }
+    100. * low / all
+}
+
+#[test]
+fn ring_sounds_of_the_specification() {
+    for model in MODELS {
+        let base = Params {
+            model,
+            ..with(&[("vary", 0.), ("lowcut", 6000.)])
+        };
+        let dry = one(&base, 1., Open, 48000, 0);
+        let dry_share = low_share(&dry[0]);
+        println!("{model:?} dry: {dry_share:.0} % below 5 kHz");
+        for (name, values) in [
+            ("CLANG", [0.8, 1370., 0., 50., 0., 3500.]),
+            ("ZAP", [0.9, 900., 30., 60., 0., 2500.]),
+            ("GROWL", [1., 140., -12., 120., 0., 3000.]),
+            ("OWN", [1., 1000., 0., 50., 1., 4000.]),
+        ] {
+            let ids = [
+                "ring",
+                "ringhz",
+                "ringsweep",
+                "ringfall",
+                "ringown",
+                "lowcut",
+            ];
+            let mut p = base;
+            for (id, v) in ids.into_iter().zip(values) {
+                p.set(id, v);
+            }
+            let out = one(&p, 1., Open, 48000, 0);
+            // The same low cut without the ring modulation.
+            let cut = one(&change(p, &[("ring", 0.)]), 1., Open, 48000, 0);
+            println!(
+                "{model:?} {name}: {:.0} %, {:.0} % without ring, peak {:.2} of the dry sound, level {:+.1} dB",
+                low_share(&out[0]),
+                low_share(&cut[0]),
+                peak(&out) / peak(&dry),
+                rms_db(&out[0][..4800]) - rms_db(&cut[0][..4800]),
+            );
+            assert!(low_share(&out[0]) > dry_share, "{model:?} {name}");
+            assert!(peak(&out) < 2. * peak(&dry), "{model:?} {name}");
+        }
+    }
+}
+
+#[test]
+fn ring_leaves_the_stick_alone() {
+    for model in MODELS {
+        let mut p = with(&[("vary", 0.), ("lowcut", 1000.), ("quality", 2.)]);
+        p.model = model;
+        let q = change(p, &[("ring", 1.), ("ringhz", 700.)]);
+        let [dry, _] = one(&p, 1., Knob, 48000, STICK);
+        let [wet, _] = one(&q, 1., Knob, 48000, STICK);
+        let error: Vec<_> = dry.iter().zip(&wet).map(|(a, b)| a - b).collect();
+        let ratio = rms_db(&error) - rms_db(&dry);
+        println!("{model:?}: change of the stick {ratio:.1} dB");
+        // The low cut of the plate runs at another rate here: a small phase shift.
+        assert!(ratio < -25., "{model:?}");
+    }
+}
+
+#[test]
+fn self_modulation_has_no_offset() {
+    for model in MODELS {
+        for (drive, size) in [(0., 0.1), (2., 0.1), (12., 0.1), (30., 1.)] {
+            let mut p = with(&[
+                ("ring", 1.),
+                ("ringown", 1.),
+                ("lowcut", 20.),
+                ("decay", 3000.),
+                ("drive", drive),
+                ("size", size),
+            ]);
+            p.model = model;
+            let out = one(&p, 1., Open, 48000, 0);
+            let levels: Vec<_> = out[0][..48000]
+                .chunks(9600)
+                .map(|x| (x.iter().sum::<f32>() / x.len() as f32).abs())
+                .map(|x| 20. * x.max(1e-9).log10())
+                .collect();
+            println!("{model:?} drive {drive}: offset in 200 ms steps {levels:.1?} dBFS");
+            let worst = levels.into_iter().fold(f32::MIN, f32::max);
+            assert!(worst < -60., "{model:?} drive {drive}");
         }
     }
 }
@@ -579,7 +699,12 @@ fn live(
 #[test]
 fn unchanged_controls_leave_the_sound_alone() {
     for model in MODELS {
-        let mut p = with(&[("pedal", 1.), ("lowcut", 500.), ("bloom", 0.5)]);
+        let mut p = with(&[
+            ("pedal", 1.),
+            ("lowcut", 500.),
+            ("bloom", 0.5),
+            ("ring", 0.5),
+        ]);
         p.model = model;
         let [mut l, _] = one(&p, 1., Knob, 48000, 0);
         l.resize(200 * 64, 0.);
@@ -598,10 +723,18 @@ fn fast_automation_does_not_click() {
             ("tune", -24., 24.),
             ("density", 0., 1.),
             ("drive", 0., 30.),
+            ("ring", 0., 1.),
+            ("ringhz", 20., 8000.),
+            ("ringsweep", -48., 48.),
+            ("ringfall", 5., 1000.),
+            ("ringown", 0., 1.),
         ] {
             // No stick and no noise: only the ringing sound can make a step.
             let mut p = crash(&[("decay", 8000.), ("damp", 0.), ("stick", 0.), ("noise", 0.)]);
             p.model = model;
+            if id.starts_with("ring") && id != "ring" {
+                p = change(p, &[("ring", 1.), ("ringhz", 1000.), ("ringsweep", 24.)]);
+            }
             let mut fixed = 0f32;
             for value in [low, high, (low + high) / 2.] {
                 let q = change(p, &[(id, value)]);

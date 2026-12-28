@@ -6,6 +6,7 @@ mod decimate;
 mod filter;
 mod osc;
 mod plate;
+mod ring;
 mod voice;
 #[cfg(feature = "vst")]
 mod vst;
@@ -18,13 +19,13 @@ pub const LATENCY: usize = decimate::UP + decimate::DOWN;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Model {
     M808,
-    Ring,
+    Cross,
     Plate,
     Wav,
 }
 impl Model {
     /// Projects store the index: append new models, never reorder.
-    pub const ALL: [Self; 4] = [Self::M808, Self::Ring, Self::Plate, Self::Wav];
+    pub const ALL: [Self; 4] = [Self::M808, Self::Cross, Self::Plate, Self::Wav];
 }
 
 /// Range and start value of one control.
@@ -37,7 +38,7 @@ pub struct Spec {
 }
 
 /// Controls that glide in octaves.
-const GEOMETRIC: [&str; 4] = ["decay", "swell", "lowcut", "highcut"];
+const GEOMETRIC: [&str; 6] = ["decay", "swell", "lowcut", "highcut", "ringhz", "ringfall"];
 
 macro_rules! params {
     ($($id:ident $min:literal $max:literal $start:literal;)*) => {
@@ -116,14 +117,14 @@ impl Params {
     #[rustfmt::skip]
     pub fn apply(&mut self, kit: Kit) {
         let (model, values) = match kit {
-            Kit::Hat => (Model::M808, [0.1, 1., 0.15, 0.4, 0., 0., 450., 0., 30., 6000.]),
-            Kit::Ride => (Model::Plate, [0.6, 0.5, 0.05, 1., 0.25, 1., 3000., 0.2, 25., 400.]),
-            Kit::Crash => (Model::Plate, [0.9, 0.9, 0.2, 0.5, 0., 1., 4500., 0.8, 45., 250.]),
+            Kit::Hat => (Model::M808, [0.1, 1., 0.15, 0.4, 0., 0., 450., 0., 30., 6000., 0.]),
+            Kit::Ride => (Model::Plate, [0.6, 0.5, 0.05, 1., 0.25, 1., 3000., 0.2, 25., 400., 0.]),
+            Kit::Crash => (Model::Plate, [0.9, 0.9, 0.2, 0.5, 0., 1., 4500., 0.8, 45., 250., 0.]),
         };
         self.model = model;
         [
             self.size, self.density, self.noise, self.stick, self.bell,
-            self.pedal, self.decay, self.bloom, self.swell, self.lowcut,
+            self.pedal, self.decay, self.bloom, self.swell, self.lowcut, self.ring,
         ] = values;
     }
 }

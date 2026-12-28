@@ -7,6 +7,7 @@ use crate::{
     filter::{Ramp, Svf, Tilt, svf, tilt},
     mix as scramble, osc,
     plate::{Dome, Form, Plate, Strike},
+    ring::{Ring, modulate},
 };
 use phosphor_core::{Room, clip, db};
 use std::f32::consts::TAU;
@@ -105,7 +106,12 @@ const CRUSH: usize = WET + 1;
 const HIGHCUT: usize = CRUSH + 1;
 const ROOM: usize = HIGHCUT + 1;
 const OUTPUT: usize = ROOM + 1;
-type Mix = [f32; OUTPUT + 1];
+/// Amount of ring modulation, its own carrier, and the share of the plate that
+/// takes the oversampled way through it.
+const RING: usize = OUTPUT + 1;
+const OWN: usize = RING + 1;
+const DETOUR: usize = OWN + 1;
+type Mix = [f32; DETOUR + 1];
 
 /// Places in the filter settings, shared by both channels.
 const LOW_BAND: usize = 0;
@@ -114,7 +120,9 @@ const HISS: usize = 2;
 const TILT: usize = 3;
 const CUT: usize = 4;
 const TOP: usize = 6;
-const FILTERS: usize = 8;
+/// The low cut of the plate behind the ring modulation.
+const HOT_CUT: usize = 8;
+const FILTERS: usize = 10;
 /// Two filters with these resonances make a fourth-order Butterworth.
 const BUTTERWORTH: [f32; 2] = [0.5412, 1.3066];
 
@@ -127,6 +135,10 @@ struct Side {
     top: [Svf; 2],
     up: Upsampler,
     down: Decimator,
+    /// The way of the plate through the ring modulation.
+    ring_up: Upsampler,
+    ring_cut: [Svf; 2],
+    ring_down: Decimator,
 }
 impl Side {
     fn new() -> Self {
@@ -138,6 +150,9 @@ impl Side {
             top: Default::default(),
             up: Upsampler::new(),
             down: Decimator::new(),
+            ring_up: Upsampler::new(),
+            ring_cut: Default::default(),
+            ring_down: Decimator::new(),
         }
     }
     fn clear(&mut self) {
@@ -180,7 +195,7 @@ struct Touch {
 
 /// Layer levels before the drive.
 const METAL_LEVEL: f32 = 2.;
-const RING_LEVEL: f32 = 0.8;
+const CROSS_LEVEL: f32 = 0.8;
 const PLATE_LEVEL: f32 = 0.4;
 const NOISE_LEVEL: f32 = 1.;
 const STICK_LEVEL: f32 = 1.3;
@@ -228,6 +243,14 @@ pub struct Voice {
     delay: Delay,
     /// The saturation of the plate is running, it is bypassed without drive.
     hot: bool,
+    /// The plate also runs through the ring modulation. The new way is silent
+    /// for `warm` samples, until its filters are full.
+    detour: bool,
+    warm: usize,
+    ring: Ring,
+    /// Offset of each channel behind the saturation.
+    offset: [f32; 2],
+    stick_up: Upsampler,
     env: [Env; 2],
     times: [f32; 2],
     stick: Stick,
@@ -288,6 +311,11 @@ impl Voice {
                 at: 0,
             },
             hot: false,
+            detour: false,
+            warm: 0,
+            ring: Default::default(),
+            offset: [0.; 2],
+            stick_up: Upsampler::new(),
             env: Default::default(),
             times: [0.; 2],
             stick: Default::default(),
@@ -328,6 +356,7 @@ impl Voice {
         self.moving = false;
         self.clock = 0;
         self.bank.reset(&mut Rng::new(!self.seed));
+        self.ring = Default::default();
         self.clear();
     }
     /// Take over from an engine that is about to be freed: fade its last output.
@@ -346,6 +375,8 @@ impl Voice {
         (self.surge, self.slope) = (0., 0.);
         self.delay.buffer.fill([0.; 2]);
         self.hot = false;
+        self.detour = false;
+        self.offset = [0.; 2];
         self.sides.iter_mut().for_each(Side::clear);
         self.crush.clear();
         self.room.clear();
@@ -408,6 +439,10 @@ impl Voice {
                 gain,
             }
         };
+
+        if how != Articulation::Pedal || fresh {
+            self.ring.hit();
+        }
 
         self.factor = 1 << p.quality as u32;
         let rate = self.inner_rate();
@@ -497,18 +532,20 @@ impl Voice {
         let p = self.now;
         let touch = self.touch;
         let rate = self.inner_rate();
-        let (plate, ring) = (p.model == Model::Plate, p.model == Model::Ring);
+        let (plate, cross) = (p.model == Model::Plate, p.model == Model::Cross);
 
         // Tone.
         let pitch = (p.tune / 12. - p.size + touch.cents / 1200.).exp2();
         for (i, step) in self.bank.step.iter_mut().enumerate() {
-            *step = (osc::hz(i, p.clang, ring) * pitch / rate).min(0.45);
+            *step = (osc::hz(i, p.clang, cross) * pitch / rate).min(0.45);
         }
         let shift = (p.tune / 24. - p.size / 2.).exp2();
         let bands = [3440. * shift, 7100. * shift];
-        let width = if ring { [0.8, 0.8] } else { [2.5, 2.] };
+        let width = if cross { [0.8, 0.8] } else { [2.5, 2.] };
         let color = (p.color - touch.shade).max(-1.);
         let [cut_a, cut_b] = BUTTERWORTH.map(|q| svf(p.lowcut, q, rate));
+        let hot = self.rate * self.factor as f32;
+        let [hot_a, hot_b] = BUTTERWORTH.map(|q| svf(p.lowcut, q, hot));
         let [top_a, top_b] = BUTTERWORTH.map(|q| svf(p.highcut, q, self.rate));
         let shape = [
             svf(bands[0], width[0], rate),
@@ -519,8 +556,12 @@ impl Voice {
             cut_b,
             top_a,
             top_b,
+            hot_a,
+            hot_b,
         ];
         self.shape.aim(shape, ramp);
+        self.ring
+            .tune(p.ringhz, p.ringsweep, p.ringfall, self.rate, self.factor);
 
         // Pedal.
         let open = match touch.how {
@@ -577,7 +618,7 @@ impl Voice {
 
         // Levels.
         let audible = |layer: u32| (self.solo == 0 || self.solo & layer != 0) as u32 as f32;
-        let count = if ring {
+        let count = if cross {
             1. + 2. * p.density
         } else {
             2. + 4. * p.density
@@ -592,7 +633,7 @@ impl Voice {
         }
         let metal = match p.model {
             Model::Plate => PLATE_LEVEL,
-            Model::Ring => RING_LEVEL,
+            Model::Cross => CROSS_LEVEL,
             _ => METAL_LEVEL,
         };
         self.goal[METAL_GAIN] = metal * audible(METAL);
@@ -607,6 +648,9 @@ impl Voice {
         self.goal[HIGHCUT] = if p.highcut < 20000. { 1. } else { 0. };
         self.goal[ROOM] = p.room;
         self.goal[OUTPUT] = db(p.output);
+        self.goal[RING] = p.ring;
+        self.goal[OWN] = p.ringown;
+        self.goal[DETOUR] = if p.ring > 0. { 1. } else { 0. };
         self.crush.tune(p.crush, self.rate);
         self.room.tune(p.room);
     }
@@ -654,6 +698,7 @@ impl Voice {
                 self.age += 1;
             } else {
                 self.bank.skip(self.factor);
+                self.ring.skip();
             }
             self.clock = self.clock.wrapping_add(1);
             if self.fade > 0. {
@@ -689,7 +734,7 @@ impl Voice {
         }
         self.trail += (1. - (-step / TRAIL).exp()) * (self.open - self.trail);
         // Reach an exact bypass.
-        for i in [WET, CRUSH, HIGHCUT, ROOM] {
+        for i in [WET, CRUSH, HIGHCUT, ROOM, RING, OWN, DETOUR] {
             if self.goal[i] == 0. && self.mix[i] < 1e-4 {
                 self.mix[i] = 0.;
             }
@@ -716,6 +761,16 @@ impl Voice {
             self.electric()
         };
         let m = &self.mix;
+        let mut y = y;
+        if m[RING] > 0. {
+            // Metal that modulates itself is lopsided, and the saturation turns
+            // this into an offset behind the low cut.
+            let part = TAU * 20. / self.rate;
+            for (y, offset) in y.iter_mut().zip(&mut self.offset) {
+                *offset += part * (*y - *offset);
+                *y -= m[RING] * m[OWN] * *offset;
+            }
+        }
         let mut y = self.crush.next(y, m[CRUSH]);
         if m[HIGHCUT] > 0. {
             for (y, side) in y.iter_mut().zip(&mut self.sides) {
@@ -748,12 +803,13 @@ impl Voice {
     }
     /// Oscillators at the internal rate, `UP` samples ahead of the plate.
     fn electric(&mut self) -> [f32; 2] {
-        let ring = self.now.model == Model::Ring;
+        self.ring.advance();
+        let cross = self.now.model == Model::Cross;
         let mut inner = [[0.; 2]; 4];
         for frame in &mut inner[..self.factor] {
             self.glide();
-            let tones = if ring {
-                self.bank.next_ring()
+            let tones = if cross {
+                self.bank.next_cross()
             } else {
                 self.bank.next()
             };
@@ -768,15 +824,37 @@ impl Voice {
                 let high = side.bands[1].band(tone, &self.shape.now[HIGH_BAND]) * env[1];
                 metal[channel] = 0.7 * low + high + bell;
             }
-            let x = self.layers(metal, env[1]);
+            let (x, stick) = self.layers(metal, env[1]);
             let m = &self.mix;
-            *frame = x.map(|x| x + m[WET] * (clip(x * m[GAIN]) * m[MAKEUP] - x));
+            let sine = self.ring.next();
+            let x = x.map(|x| modulate(x, sine, m[OWN], m[RING]));
+            let x = self.low_cut(x, stick);
+            *frame = x.map(|x| self.saturate(x));
         }
         std::array::from_fn(|c| self.sides[c].down.next(&inner.map(|v| v[c]), self.factor))
     }
-    /// Modes at the host rate. Only the saturation runs at the internal rate.
+    /// Modes at the host rate. Only the ring modulation and the saturation run at
+    /// the internal rate.
     fn struck(&mut self) -> [f32; 2] {
+        if self.goal[DETOUR] > 0. && !self.detour {
+            self.detour = true;
+            self.warm = if self.mix[DETOUR] == 0. {
+                2 * LATENCY
+            } else {
+                0
+            };
+            self.stick_up.clear();
+            for side in &mut self.sides {
+                side.ring_up.clear();
+                side.ring_cut = Default::default();
+                side.ring_down.clear();
+            }
+        }
         self.glide();
+        if self.warm > 0 {
+            self.warm -= 1;
+            self.mix[DETOUR] = 0.;
+        }
         // Unit power of the noise that carries the bloom.
         let noise = 3f32.sqrt() * self.surge * self.rng.next();
         let [middle, side] = self.plate.next(noise);
@@ -784,7 +862,45 @@ impl Voice {
         let middle = middle * self.mix[MIDDLE] + self.dome.next();
         self.env[0].next(self.rise);
         let hiss = self.env[1].next(self.rise);
-        let x = self.layers([middle + side, middle - side], hiss);
+        let (x, stick) = self.layers([middle + side, middle - side], hiss);
+        let direct = self.low_cut(x, stick);
+        let direct = self.driven(direct);
+        if !self.detour {
+            self.ring.skip();
+            return direct;
+        }
+        let ringing = self.modulated(x, stick);
+        let share = self.mix[DETOUR];
+        self.detour = share > 0. || self.warm > 0 || self.goal[DETOUR] > 0.;
+        std::array::from_fn(|c| direct[c] + share * (ringing[c] - direct[c]))
+    }
+    /// The plate with ring modulation. The stick goes around it. The delay is
+    /// `LATENCY`, as in `driven`.
+    fn modulated(&mut self, x: [f32; 2], stick: f32) -> [f32; 2] {
+        self.ring.advance();
+        let stick = self.stick_up.next(stick, self.factor);
+        let up: [_; 2] = std::array::from_fn(|c| self.sides[c].ring_up.next(x[c], self.factor));
+        let mut inner = [[0.; 4]; 2];
+        for i in 0..self.factor {
+            let sine = self.ring.next();
+            for (c, side) in self.sides.iter_mut().enumerate() {
+                let x = modulate(up[c][i], sine, self.mix[OWN], self.mix[RING]);
+                let x = side.ring_cut[0].high(x + stick[i], &self.shape.now[HOT_CUT]);
+                inner[c][i] = side.ring_cut[1].high(x, &self.shape.now[HOT_CUT + 1]);
+            }
+            for x in &mut inner {
+                x[i] = self.saturate(x[i]);
+            }
+        }
+        std::array::from_fn(|c| self.sides[c].ring_down.next(&inner[c], self.factor))
+    }
+    #[inline]
+    fn saturate(&self, x: f32) -> f32 {
+        let m = &self.mix;
+        x + m[WET] * (clip(x * m[GAIN]) * m[MAKEUP] - x)
+    }
+    /// Saturation of the plate, bypassed without drive.
+    fn driven(&mut self, x: [f32; 2]) -> [f32; 2] {
         let dry = self.delay.next(x, LATENCY);
         let wet = self.mix[WET];
         if wet == 0. {
@@ -809,22 +925,30 @@ impl Voice {
             dry[c] + wet * (hot - dry[c])
         })
     }
-    /// Add noise and stick to the metal and apply the filters before the drive.
+    /// Metal with noise, and the stick that goes around the ring modulation.
     #[inline]
-    fn layers(&mut self, metal: [f32; 2], env: f32) -> [f32; 2] {
+    fn layers(&mut self, metal: [f32; 2], env: f32) -> ([f32; 2], f32) {
         let m = &self.mix;
         let noise = [self.rng.next(), self.rng.next()].map(|v| v * self.noise);
         let stick = self.stick.next(self.rng.next()) * m[STICK_GAIN];
         let shape = &self.shape.now;
-        std::array::from_fn(|channel| {
+        let x = std::array::from_fn(|channel| {
             let side = &mut self.sides[channel];
             let sign = [1., -1.][channel];
             let hiss = m[MIDDLE] * noise[0] + sign * m[SIDE] * noise[1];
             let hiss = side.noise.band(hiss, &shape[HISS]) * env;
             let x = m[METAL_GAIN] * metal[channel] + m[NOISE_GAIN] * hiss;
-            let x = side.tilt.next(x, &shape[TILT]);
-            let x = side.cut[0].high(x + stick, &shape[CUT]);
-            side.cut[1].high(x, &shape[CUT + 1])
+            side.tilt.next(x, &shape[TILT])
+        });
+        (x, stick)
+    }
+    #[inline]
+    fn low_cut(&mut self, x: [f32; 2], stick: f32) -> [f32; 2] {
+        let shape = &self.shape.now;
+        std::array::from_fn(|channel| {
+            let cut = &mut self.sides[channel].cut;
+            let x = cut[0].high(x[channel] + stick, &shape[CUT]);
+            cut[1].high(x, &shape[CUT + 1])
         })
     }
 }
