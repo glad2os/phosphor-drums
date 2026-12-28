@@ -1,6 +1,6 @@
 # Phosphor Snare
 
-A monophonic snare drum synthesizer for macOS, the companion of [Phosphor Kick](../README.md). Play it as a VST3 instrument or render one-shots from the command line. Both use the same Rust engine, and both plug-ins work side by side in one project.
+A monophonic snare drum synthesizer for macOS, the companion of [Phosphor Kick](../docs/KICK.md) in [Phosphor Drums](../README.md). Play it as a VST3 instrument or render one-shots from the command line. Both use the same Rust engine, and both plug-ins work side by side in one project.
 
 ![Phosphor Snare with the three envelopes](plugin/Preview.png)
 
