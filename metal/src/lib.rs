@@ -113,19 +113,18 @@ pub enum Kit {
     Ride,
     Crash,
 }
+// Generated from plugin/Kits.def.
+include!(concat!(env!("OUT_DIR"), "/kits.rs"));
 impl Params {
-    #[rustfmt::skip]
     pub fn apply(&mut self, kit: Kit) {
-        let (model, values) = match kit {
-            Kit::Hat => (Model::M808, [0.1, 1., 0.15, 0.4, 0., 0., 450., 0., 30., 6000., 0.]),
-            Kit::Ride => (Model::Plate, [0.6, 0.5, 0.05, 1., 0.25, 1., 3000., 0.2, 25., 400., 0.]),
-            Kit::Crash => (Model::Plate, [0.9, 0.9, 0.2, 0.5, 0., 1., 4500., 0.8, 45., 250., 0.]),
-        };
-        self.model = model;
-        [
-            self.size, self.density, self.noise, self.stick, self.bell,
-            self.pedal, self.decay, self.bloom, self.swell, self.lowcut, self.ring,
-        ] = values;
+        for (id, values) in KITS {
+            let value = values[kit as usize];
+            if *id == "model" {
+                self.model = Model::ALL[value as usize];
+            } else {
+                assert!(self.set(id, value), "unknown control {id}");
+            }
+        }
     }
 }
 

@@ -1,0 +1,13 @@
+// PM_KIT(id, HAT, RIDE, CRASH). Every other control stays.
+PM_KIT(model, 0, 2, 2)
+PM_KIT(size, .1, .6, .9)
+PM_KIT(density, 1, .5, .9)
+PM_KIT(noise, .15, .05, .2)
+PM_KIT(stick, .4, 1, .5)
+PM_KIT(bell, 0, .25, 0)
+PM_KIT(pedal, 0, 1, 1)
+PM_KIT(decay, 450, 3000, 4500)
+PM_KIT(bloom, 0, .2, .8)
+PM_KIT(swell, 30, 25, 45)
+PM_KIT(lowcut, 6000, 400, 250)
+PM_KIT(ring, 0, 0, 0)
