@@ -1,3 +1,4 @@
+use phosphor_core::{Halfband, clip, db};
 use std::f32::consts::TAU;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -20,46 +21,6 @@ impl Default for Effects {
             transient_db: 0.,
             oversample: 1,
         }
-    }
-}
-
-pub(crate) fn db(x: f32) -> f32 {
-    10f32.powf(x / 20.)
-}
-fn clip(x: f32) -> f32 {
-    let x = x.clamp(-3., 3.);
-    x * (27. + x * x) / (27. + 9. * x * x)
-}
-
-// Symmetric Blackman-windowed halfband FIR. Store the two phases separately.
-// One phase has only its centre tap, the other has seven symmetric pairs.
-#[derive(Default)]
-struct Halfband {
-    even: [f32; 14],
-    odd: [f32; 7],
-}
-impl Halfband {
-    fn pair(&mut self, a: f32, b: f32) -> f32 {
-        self.even.copy_within(..13, 1);
-        self.even[0] = a;
-        let mut y = self.odd[6] * 0.5;
-        self.odd.copy_within(..6, 1);
-        self.odd[0] = b;
-        for (i, c) in [
-            0.31263623,
-            -0.09010776,
-            0.04010779,
-            -0.017917197,
-            0.007100923,
-            -0.0022303062,
-            0.0004103267,
-        ]
-        .iter()
-        .enumerate()
-        {
-            y += c * (self.even[6 - i] + self.even[7 + i]);
-        }
-        y
     }
 }
 
@@ -143,25 +104,6 @@ impl Rack {
             }
             2 => self.filters[0].pair(x[0], x[1]),
             _ => x[0],
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn halfband_keeps_dc_and_rejects_stopband() {
-        let mut f = Halfband::default();
-        let mut g = Halfband::default();
-        for i in 0..100 {
-            let y = f.pair(1., 1.);
-            let tone = |j| (TAU * 0.375 * (2 * i + j) as f32).sin();
-            let z = g.pair(tone(0), tone(1));
-            if i > 20 {
-                assert!((y - 1.).abs() < 1e-5);
-                assert!(z.abs() < 0.001);
-            }
         }
     }
 }

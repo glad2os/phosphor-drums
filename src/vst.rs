@@ -132,7 +132,7 @@ fn hit(e: &mut Engine, v: &Hit, bpm: f32, velocity: f32, legacy_cut: bool) -> us
     if let Some(voice) = &mut e.voice {
         voice.legacy_cut = legacy_cut;
     }
-    e.gain = velocity * super::fx::db(v.output);
+    e.gain = velocity * phosphor_core::db(v.output);
     e.voice.as_ref().map_or(0, Voice::remaining)
 }
 #[unsafe(no_mangle)]

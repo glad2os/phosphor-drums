@@ -2,8 +2,8 @@
 mod dnb;
 mod fx;
 mod sample;
-pub use sample::read_mono;
-use sample::resample;
+pub use phosphor_core::read_mono;
+use phosphor_core::resample;
 #[cfg(feature = "vst")]
 mod vst;
 pub use dnb::Pitch;

@@ -4,6 +4,7 @@
 // The folder is a local editor preference, never a path supplied by a project.
 struct Library {
     using List = std::vector<juce::File>;
+    juce::String extension{"pkick"};
     juce::File folder;
     List files;
     std::future<List> pending;
@@ -13,7 +14,8 @@ struct Library {
         if (cancel)
             *cancel = true;
     }
-    static List scan(const juce::File &root, const std::atomic<bool> &stop) {
+    static List scan(const juce::File &root, const std::atomic<bool> &stop,
+                     const juce::String &extension = "pkick") {
         List result;
         constexpr int maxDepth = 8;
         constexpr size_t maxFiles = 2048;
@@ -32,7 +34,7 @@ struct Library {
                 if (f.isDirectory()) {
                     if (depth < maxDepth)
                         self(self, f, depth + 1);
-                } else if (f.hasFileExtension("pkick"))
+                } else if (f.hasFileExtension(extension))
                     result.push_back(f);
             }
         };
@@ -59,7 +61,7 @@ struct Library {
         // No detached thread can execute plug-in code after module unload.
         static juce::ThreadPool workers(2);
         auto job = std::make_shared<std::packaged_task<List()>>(
-            [root = folder, stop = cancel] { return scan(root, *stop); });
+            [root = folder, stop = cancel, ext = extension] { return scan(root, *stop, ext); });
         pending = job->get_future();
         workers.addJob([job] { (*job)(); });
     }
