@@ -2,6 +2,7 @@
 //! Only `ps_new` and `ps_free` allocate. Panics never leave a function.
 use crate::{Params, Voice};
 use std::{
+    io::Cursor,
     panic::{AssertUnwindSafe, catch_unwind},
     ptr, slice,
 };
@@ -15,12 +16,40 @@ const SEED: u64 = 1;
 fn guard<T>(fallback: T, f: impl FnOnce() -> T) -> T {
     catch_unwind(AssertUnwindSafe(f)).unwrap_or(fallback)
 }
-/// Returns null for an unsupported sample rate.
+fn make(rate: u32, crack: &[u8], wires: &[u8]) -> Option<Voice> {
+    let mut voice = Voice::new(rate, SEED).ok()?;
+    if !crack.is_empty() {
+        let (x, from) = phosphor_core::read_mono(Cursor::new(crack)).ok()?;
+        voice.set_crack(&x, from).ok()?;
+    }
+    if !wires.is_empty() {
+        let (x, from) = phosphor_core::read_mono(Cursor::new(wires)).ok()?;
+        voice.set_wires(&x, from).ok()?;
+    }
+    Some(voice)
+}
+/// `crack` and `wires` are WAV files in memory, a length of 0 means none.
+/// Returns null for an unsupported sample rate or a bad WAV.
 #[unsafe(no_mangle)]
-extern "C" fn ps_new(rate: u32) -> *mut Voice {
-    guard(ptr::null_mut(), || {
-        Voice::new(rate, SEED).map_or(ptr::null_mut(), |v| Box::into_raw(Box::new(v)))
+unsafe extern "C" fn ps_new(
+    rate: u32,
+    crack: *const u8,
+    crack_len: usize,
+    wires: *const u8,
+    wires_len: usize,
+) -> *mut Voice {
+    // The host keeps both byte arrays alive for the duration of this call.
+    let bytes = |p: *const u8, len| {
+        if len == 0 || p.is_null() {
+            &[][..]
+        } else {
+            unsafe { slice::from_raw_parts(p, len) }
+        }
+    };
+    guard(None, || {
+        make(rate, bytes(crack, crack_len), bytes(wires, wires_len))
     })
+    .map_or(ptr::null_mut(), |v| Box::into_raw(Box::new(v)))
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn ps_free(e: *mut Voice) {
@@ -103,6 +132,22 @@ mod tests {
     #[global_allocator]
     static COUNTER: Counter = Counter;
 
+    fn engine(rate: u32) -> *mut Voice {
+        unsafe { ps_new(rate, ptr::null(), 0, ptr::null(), 0) }
+    }
+    fn wav(samples: &[f32]) -> Vec<u8> {
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 44100,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut bytes = Cursor::new(Vec::new());
+        let mut w = hound::WavWriter::new(&mut bytes, spec).unwrap();
+        samples.iter().for_each(|&v| w.write_sample(v).unwrap());
+        w.finalize().unwrap();
+        bytes.into_inner()
+    }
     fn start(model: f32) -> Hit {
         let p = Params::default();
         let mut h = Hit {
@@ -117,7 +162,13 @@ mod tests {
 
     #[test]
     fn hit_and_render_do_not_allocate() {
-        let e = unsafe { &mut *ps_new(48000) };
+        let x: Vec<f32> = (0..9000).map(|i| (i as f32 * 0.7).sin()).collect();
+        let x = wav(&x);
+        for n in [0, x.len()] {
+            no_allocations(unsafe { &mut *ps_new(48000, x.as_ptr(), n, x.as_ptr(), n) });
+        }
+    }
+    fn no_allocations(e: &mut Voice) {
         let (mut l, mut r) = ([0.; 480], [0.; 480]);
         let before = CALLS.get();
         for i in 0..48 {
@@ -138,9 +189,19 @@ mod tests {
     }
     #[test]
     fn errors_stop_the_voice() {
-        assert!(ps_new(1).is_null());
+        assert!(engine(1).is_null());
+        for bad in [
+            b"RIFF".to_vec(),
+            wav(&[]),
+            wav(&[0.; 100]),
+            wav(&[f32::NAN; 9]),
+        ] {
+            let (p, n) = (bad.as_ptr(), bad.len());
+            assert!(unsafe { ps_new(48000, p, n, ptr::null(), 0) }.is_null());
+            assert!(unsafe { ps_new(48000, ptr::null(), 0, p, n) }.is_null());
+        }
         unsafe { ps_free(ptr::null_mut()) };
-        let e = unsafe { &mut *ps_new(48000) };
+        let e = unsafe { &mut *engine(48000) };
         let (mut l, mut r) = ([0.; 100], [0.; 100]);
         for model in [-1., 0.5, 4., f32::NAN] {
             assert!(ps_hit(e, &start(0.), 1.) > 0);
@@ -154,7 +215,7 @@ mod tests {
     }
     #[test]
     fn transfer_fades_the_old_engine() {
-        let (a, b) = unsafe { (&mut *ps_new(48000), &mut *ps_new(96000)) };
+        let (a, b) = unsafe { (&mut *engine(48000), &mut *engine(96000)) };
         let (mut l, mut r) = ([0.; 200], [0.; 200]);
         ps_hit(a, &start(1.), 1.);
         unsafe { ps_render(a, l.as_mut_ptr(), r.as_mut_ptr(), 200) };

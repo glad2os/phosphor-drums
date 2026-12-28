@@ -115,6 +115,21 @@ void Panel::fileDialog(bool save, bool audio) {
             safe->timerCallback();
         });
 }
+void Panel::loadWav(int slot, const File &file) {
+    notice = k.setSlot(slot, file) ? String() : "BAD WAV";
+    view = waveView; // shows both slots
+    timerCallback();
+    repaint();
+}
+void Panel::chooseWav(int slot) {
+    picker = std::make_unique<FileChooser>("Load a WAV for " + String(slot == crackSlot ? "CRACK" : "WIRES"),
+                                           File::getSpecialLocation(File::userMusicDirectory), "*.wav");
+    picker->launchAsync(FileBrowserComponent::openMode | FileBrowserComponent::canSelectFiles,
+                        [safe = Component::SafePointer<Panel>(this), slot](const FileChooser &fc) {
+                            if (safe && fc.getResult() != File())
+                                safe->loadWav(slot, fc.getResult());
+                        });
+}
 void Panel::dragOut() {
     const auto dir = home("Renders");
     const auto f = dir.getNonexistentChildFile(fileStem(), ".wav", false);

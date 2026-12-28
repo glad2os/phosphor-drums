@@ -109,7 +109,7 @@ void Panel::drawGraph(Graphics &g) {
         drawSpectrum(g);
     } else {
         for (int x = left; x <= right; x += 40)
-            for (int y = 76; y < base; y += 8)
+            for (int y = view == waveView ? 92 : 76; y < base; y += 8)
                 g.fillRect(x, y, 1, 1);
         view == envView ? drawEnvelopes(g) : drawWave(g);
     }
@@ -131,7 +131,8 @@ void Panel::drawEnvelopes(Graphics &g) {
     auto slope = [&](float level, float ms, int x) {
         return levelY(level * jmax(0.f, 1 - span * float(x - left) / (right - left) / ms));
     };
-    int skin = slope(1, v[param::ring], left), crack = slope(v[param::crack], 12, left);
+    const float burst = slotNames[crackSlot].isEmpty() ? 12.f : 24.f;
+    int skin = slope(1, v[param::ring], left), crack = slope(v[param::crack], burst, left);
     for (int x = left; x <= right; x++) {
         // WIRES: dithered area.
         for (int y = slope(v[param::wires], v[param::decay], x); y < base; y++)
@@ -142,7 +143,7 @@ void Panel::drawEnvelopes(Graphics &g) {
         g.fillRect(x, jmin(skin, y), 1, std::abs(y - skin) + 1);
         skin = y;
         // CRACK: dots down to the end of its burst.
-        for (const int to = slope(v[param::crack], 12, x); crack + 4 <= to; crack += 4)
+        for (const int to = slope(v[param::crack], burst, x); crack + 4 <= to; crack += 4)
             g.fillRect(x, crack, 2, 2);
     }
     // Drop line of the WIRES end.
@@ -173,14 +174,25 @@ void Panel::drawSpectrum(Graphics &g) {
         old = y;
     }
 }
+Rectangle<int> Panel::slotBox(int slot) { return {left + slot * 163, 68, 158, 15}; }
+Rectangle<int> Panel::slotCross(int slot) { return slotBox(slot).removeFromRight(15); }
 void Panel::drawWave(Graphics &g) {
+    const char *titles[] = {"CRACK: ", "WIRES: "}, *own[] = {"SYNTH", "NOISE"};
+    for (int i = 0; i < slotCount; i++) {
+        const auto r = slotBox(i), c = slotCross(i);
+        const bool loaded = slotNames[i].isNotEmpty();
+        box(g, r.getX(), r.getY(), r.getWidth(), r.getHeight(), "");
+        label(g, r.getX() + 5, r.getY() + 2,
+              titles[i] + (loaded ? slotNames[i].substring(0, 15).toUpperCase() : own[i]));
+        label(g, c.getX() + 4, c.getY() + 2, loaded ? "X" : "+");
+    }
     g.setColour(ink);
     const auto &w = wave[0];
     for (int x = 0; x < 320 && w.size() >= 320; x++) {
         const auto start = w.begin() + (ptrdiff_t)((size_t)x * w.size() / 320);
         const auto end = w.begin() + (ptrdiff_t)((size_t)(x + 1) * w.size() / 320);
         auto mm = std::minmax_element(start, end);
-        const int top = 118 - roundToInt(*mm.second * 44), bottom = 118 - roundToInt(*mm.first * 44);
+        const int top = 126 - roundToInt(*mm.second * 36), bottom = 126 - roundToInt(*mm.first * 36);
         g.fillRect(x + left, top, 1, bottom - top + 1);
     }
 }

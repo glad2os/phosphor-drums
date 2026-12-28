@@ -1,5 +1,5 @@
 //! Snare wires: stereo band noise driven by an envelope or by the skin.
-use crate::{Params, Rng};
+use crate::{Params, Rng, sample};
 use phosphor_core::{clip, db};
 use std::f32::consts::{PI, SQRT_2};
 
@@ -47,6 +47,8 @@ const LEVEL: f32 = 0.35;
 const CONTACT: f32 = 1.75;
 /// `decay` value that leaves the contact release unscaled.
 const DECAY: f32 = 190.;
+/// Delay of a recording in the side channel.
+const SIDE_MS: f32 = 11.;
 
 #[derive(Default)]
 struct Channel {
@@ -57,8 +59,7 @@ struct Channel {
     air_high: Svf,
 }
 impl Channel {
-    fn next(&mut self, band: f32, air: f32) -> f32 {
-        let x = self.rng.next();
+    fn next(&mut self, x: f32, band: f32, air: f32) -> f32 {
         let body = self.low.next(self.high.next(x).1).0;
         let top = self.air_low.next(self.air_high.next(x).1).0;
         body * band + top * air
@@ -82,10 +83,31 @@ pub(crate) struct Wires {
     rattle: f32,
     grit: f32,
     makeup: f32,
+    /// Position in the recording, in oversampled samples, and the side delay.
+    index: usize,
+    factor: usize,
+    delay: usize,
+    /// Recording values cut off by a new hit, fading in 1 ms.
+    last: [f32; 2],
+    carry: [f32; 2],
+    /// Output level just before the last hit.
+    before: f32,
+    fade: f32,
+    fade_step: f32,
 }
 impl Wires {
-    /// `gain` and `dark` (octaves) come from velocity, `rate` includes oversampling.
-    pub fn hit(&mut self, p: &Params, gain: f32, dark: f32, rate: f32, host: f32, seeds: [u64; 2]) {
+    /// `gain` and `dark` (octaves) come from velocity.
+    pub fn hit(
+        &mut self,
+        p: &Params,
+        gain: f32,
+        dark: f32,
+        host: f32,
+        factor: usize,
+        seeds: [u64; 2],
+    ) {
+        let rate = host * factor as f32;
+        self.before = self.mix();
         // A fixed ceiling keeps the noise level equal at every host rate.
         let ceiling = (0.45 * host).min(20000.);
         let half = (p.width * 0.5).exp2();
@@ -116,15 +138,64 @@ impl Wires {
         self.grit = db(p.grit);
         // Grit adds harmonics and sustain: noise at 0.5 keeps its level.
         self.makeup = 0.5 / clip(0.5 * self.grit);
+
+        self.index = 0;
+        self.factor = factor;
+        self.delay = (SIDE_MS * 0.001 * host) as usize * factor;
+        self.fade = 1.;
+        self.fade_step = 1000. / rate;
+    }
+    /// A recording has its own spectrum and level: drop the noise scaling.
+    pub fn use_recording(&mut self, p: &Params, dark: f32) {
+        self.band = LEVEL;
+        self.air = LEVEL * p.air * (-0.5 * dark).exp2();
+        // The tail keeps its level when the envelope jumps up.
+        let keep = (self.before / self.mix().max(1e-20)).min(1.);
+        self.carry = self.last.map(|v| v * keep);
+        for c in [&mut self.mid, &mut self.side] {
+            for f in [&mut c.low, &mut c.high, &mut c.air_low, &mut c.air_high] {
+                f.s = f.s.map(|v| v * keep);
+            }
+        }
+    }
+    /// Envelope level: classic at rattle 0, skin contact at 1.
+    fn mix(&self) -> f32 {
+        self.env + (self.level - self.env) * self.rattle
+    }
+    /// Next pair of source values: independent noise, or the recording and its
+    /// delayed copy. The delay sits in the side channel, so mono stays clean.
+    fn source(&mut self, recording: &[f32]) -> [f32; 2] {
+        if recording.is_empty() {
+            let side = if self.spread == 0. {
+                0.
+            } else {
+                self.side.rng.next()
+            };
+            return [self.mid.rng.next(), side];
+        }
+        let late = self.index.checked_sub(self.delay);
+        let mut x = [
+            sample::at(recording, self.index, self.factor),
+            late.map_or(0., |i| sample::at(recording, i, self.factor)),
+        ];
+        self.index = self.index.saturating_add(1);
+        if self.fade > 0. {
+            for (x, old) in x.iter_mut().zip(self.carry) {
+                *x += old * self.fade;
+            }
+            self.fade -= self.fade_step;
+        }
+        self.last = x;
+        x
     }
     fn saturate(&self, x: f32) -> f32 {
         clip(x * self.grit) * self.makeup
     }
     /// `motion` is the skin movement of a full hit, 0..1.
-    pub fn next(&mut self, motion: f32) -> [f32; 2] {
+    pub fn next(&mut self, motion: f32, recording: &[f32]) -> [f32; 2] {
         let contact = (motion - self.tight).max(0.) * self.gain * CONTACT;
         self.level = contact.max(self.level * self.release); // wires ring on after contact
-        let level = self.env + (self.level - self.env) * self.rattle;
+        let level = self.mix();
         self.env *= self.decay;
         if self.env < 1e-20 {
             self.env = 0.
@@ -132,11 +203,12 @@ impl Wires {
         if self.level < 1e-20 {
             self.level = 0.
         }
-        let mid = self.mid.next(self.band, self.air) * level;
+        let x = self.source(recording);
+        let mid = self.mid.next(x[0], self.band, self.air) * level;
         if self.spread == 0. {
             return [self.saturate(mid); 2];
         }
-        let side = self.side.next(self.band, self.air) * level * self.spread;
+        let side = self.side.next(x[1], self.band, self.air) * level * self.spread;
         [self.saturate(mid + side), self.saturate(mid - side)]
     }
 }
@@ -150,7 +222,7 @@ mod tests {
             ..Default::default()
         };
         let mut w = Wires::default();
-        w.hit(&p, 1., 0., 48000., 48000., [1, 2]);
+        w.hit(&p, 1., 0., 48000., 1, [1, 2]);
         w
     }
     #[test]
@@ -158,14 +230,15 @@ mod tests {
         let (mut driven, mut classic) = (wires(1.), wires(0.));
         let mut energy = 0.;
         for _ in 0..4800 {
-            assert_eq!(driven.next(0.), [0., 0.]);
-            energy += classic.next(0.)[0].abs();
+            assert_eq!(driven.next(0., &[]), [0., 0.]);
+            energy += classic.next(0., &[])[0].abs();
         }
         assert!(energy > 1.);
     }
     #[test]
     fn noise_level_ignores_rate_and_width() {
-        for rate in [44100., 48000., 96000., 192000., 768000.] {
+        for (host, factor) in [(44100., 1), (48000., 1), (96000., 1), (192000., 4)] {
+            let rate = host * factor as f32;
             for (color, width) in [(3200., 3.), (1000., 0.5), (800., 6.)] {
                 let p = Params {
                     color,
@@ -174,9 +247,14 @@ mod tests {
                     ..Default::default()
                 };
                 let mut c = Wires::default();
-                c.hit(&p, 1., 0., rate, rate.min(192000.), [3, 4]);
+                c.hit(&p, 1., 0., host, factor, [3, 4]);
                 let n = rate as usize;
-                let power: f32 = (0..n).map(|_| c.mid.next(c.band, 0.).powi(2)).sum();
+                let power: f32 = (0..n)
+                    .map(|_| {
+                        let x = c.source(&[])[0];
+                        c.mid.next(x, c.band, 0.).powi(2)
+                    })
+                    .sum();
                 let ratio = (power / n as f32).sqrt() / LEVEL;
                 assert!((0.85..1.15).contains(&ratio), "{rate} {color} {ratio}");
             }

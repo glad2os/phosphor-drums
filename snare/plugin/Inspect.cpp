@@ -1,5 +1,6 @@
 // Editor and preset tests without a host: Inspect [--screenshots]
-#include "Panel.h"
+// Write the Vol. 1 presets and one-shots: Inspect --bank NEW_DIR
+#include "Bank.h"
 #include <iostream>
 using namespace juce;
 #define REQUIRE(x)                                                                                           \
@@ -43,6 +44,89 @@ static bool testStorage() {
         }
     }
     std::cout << "State, ranges and foreign data OK\n";
+    return true;
+}
+static std::vector<float> renderHit(Snare &p) {
+    std::vector<float> out(2 * 9600);
+    AudioBuffer<float> rest(2, 512);
+    float *channels[] = {out.data(), out.data() + 9600};
+    AudioBuffer<float> b(channels, 2, 9600);
+    MidiBuffer none, note;
+    p.reset();
+    p.processBlock(rest, none);
+    note.addEvent(MidiMessage::noteOn(1, 38, 1.f), 0);
+    p.processBlock(b, note);
+    return out;
+}
+static bool testSlots(Snare &p, Panel &ui, const File &root) {
+    // Two different recordings made by the plug-in itself, and bad files.
+    const auto x = root.getChildFile("Stick.wav"), y = root.getChildFile("Brush.wav");
+    p.setCurrentProgram(0);
+    REQUIRE(ui.writeWav(x));
+    ui.setActual(param::model, 3);
+    REQUIRE(ui.writeWav(y));
+    p.setCurrentProgram(0);
+    const auto dry = renderHit(p);
+    auto drop = [&](const File &f, Point<int> at) {
+        ui.filesDropped({f.getFullPathName()}, at.x * ui.getWidth() / Panel::W, at.y * ui.getHeight() / Panel::H);
+    };
+    auto size = [&](int slot) { return (int64)p.slots.wav[slot].getSize(); };
+    REQUIRE(ui.isInterestedInFileDrag({x.getFullPathName()}));
+    drop(x, Panel::soloButton(crackLayer).getCentre());
+    REQUIRE(size(crackSlot) == x.getSize() && size(wiresSlot) == 0 && ui.view == Panel::waveView);
+    const auto stick = renderHit(p);
+    REQUIRE(stick != dry);
+    drop(y, {300, 120});
+    REQUIRE(size(wiresSlot) == y.getSize() && ui.notice.isEmpty());
+    const auto both = renderHit(p);
+    REQUIRE(both != stick);
+    FileOutputStream picture(work("target/SnareSlots.png"));
+    picture.setPosition(0);
+    picture.truncate();
+    REQUIRE(PNGImageFormat().writeImageToStream(ui.createComponentSnapshot(ui.getLocalBounds()), picture));
+
+    // Bad files change nothing.
+    const auto bad = root.getChildFile("Bad.wav"), big = root.getChildFile("Big.wav");
+    REQUIRE(bad.replaceWithText("not a wav"));
+    {
+        FileOutputStream out(big);
+        REQUIRE(out.setPosition(0) && out.writeRepeatedByte(0, (size_t)Slots::maxSize + 1));
+    }
+    for (auto &f : {bad, big, root.getChildFile("missing.wav")}) {
+        drop(f, {300, 120});
+        REQUIRE(ui.notice == "BAD WAV" && renderHit(p) == both);
+    }
+    // Project state and presets carry the files.
+    MemoryBlock bytes;
+    p.getStateInformation(bytes);
+    Snare other;
+    other.prepareToPlay(48000, 512);
+    other.setStateInformation(bytes.getData(), (int)bytes.getSize());
+    REQUIRE(renderHit(other) == both && other.slots.name[crackSlot] == "Stick");
+    const auto preset = root.getChildFile("With WAV.psnare"), plain = root.getChildFile("B/Example.psnare");
+    REQUIRE(p.savePatch(preset));
+    // Factory sounds keep the files, a preset brings its own.
+    p.setCurrentProgram(1);
+    REQUIRE(size(crackSlot) && size(wiresSlot));
+    REQUIRE(ui.loadPreset(plain) && ui.notice == "WAV REPLACED" && !size(crackSlot) && !size(wiresSlot));
+    REQUIRE(ui.loadPreset(preset) && ui.notice.isEmpty() && renderHit(p) == both);
+    // A broken file inside a state is refused as a whole.
+    auto t = p.snapshot();
+    t.setProperty(slotKeys[wiresSlot], MemoryBlock("RIFF", 4), nullptr);
+    REQUIRE(!p.restore(t) && renderHit(p) == both);
+    // The crosses clear the slots.
+    for (int i = 0; i < slotCount; i++) {
+        ui.timerCallback();
+        const auto at = Panel::slotCross(i).getCentre();
+        const auto pos = at.toFloat() * ((float)ui.getWidth() / Panel::W);
+        ui.mouseDown(MouseEvent(Desktop::getInstance().getMainMouseSource(), pos,
+                                ModifierKeys(ModifierKeys::leftButtonModifier), 1, 0, 0, 0, 0, &ui, &ui, Time(),
+                                pos, Time(), 1, false));
+        REQUIRE(!size(i));
+    }
+    p.setCurrentProgram(0);
+    REQUIRE(renderHit(p) == dry);
+    std::cout << "WAV slots OK\n";
     return true;
 }
 static bool testPanel(bool screenshots) {
@@ -262,6 +346,7 @@ static bool testPanel(bool screenshots) {
         for (int c = 0; c < 2; c++)
             REQUIRE(!memcmp(file.getReadPointer(c), midi.getReadPointer(c), (size_t)n * sizeof(float)));
     }
+    REQUIRE(testSlots(p, ui, root));
     // Mono hosts get the average of both channels.
     AudioBuffer<float> mono(1, 2048);
     MidiBuffer note;
@@ -278,6 +363,8 @@ static bool testPanel(bool screenshots) {
 }
 int main(int argc, char **argv) {
     ScopedJuceInitialiser_GUI gui;
+    if (argc == 3 && String(argv[1]) == "--bank")
+        return makeBank(work(argv[2])) ? 0 : 2;
     const bool screenshots = argc == 2 && String(argv[1]) == "--screenshots";
-    return testStorage() && testPanel(screenshots) ? 0 : 1;
+    return testStorage() && testPanel(screenshots) && testBank(work("snare/presets/Vol1")) ? 0 : 1;
 }

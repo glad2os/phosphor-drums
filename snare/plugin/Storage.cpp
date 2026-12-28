@@ -3,6 +3,30 @@ using namespace juce;
 // Preset file: this header, then the same ValueTree as the host state.
 static constexpr char header[] = "PS10";
 
+bool Snare::useSlots(Slots next) {
+    const ScopedLock guard(patchLock);
+    auto fresh = next.make(rate);
+    if (!fresh)
+        return false;
+    slots = std::move(next);
+    install(std::move(fresh), rate);
+    return true;
+}
+bool Snare::setSlot(int slot, const File &file) {
+    const ScopedLock guard(patchLock);
+    Slots next = slots;
+    next.wav[slot].reset();
+    next.name[slot] = String();
+    if (file != File()) {
+        if (file.getSize() <= 0 || file.getSize() > Slots::maxSize || !file.loadFileAsData(next.wav[slot]))
+            return false;
+        next.name[slot] = file.getFileNameWithoutExtension().substring(0, 128);
+    }
+    if (!useSlots(std::move(next)))
+        return false;
+    changed();
+    return true;
+}
 void Snare::changed() { updateHostDisplay(ChangeDetails().withNonParameterStateChanged(true)); }
 void Snare::setCurrentProgram(int i) {
     if (!isPositiveAndBelow(i, factoryCount))
@@ -21,6 +45,11 @@ ValueTree Snare::snapshot() {
     t.setProperty("patch", program.load(), nullptr);
     t.setProperty("locks", locks.load(), nullptr);
     t.setProperty("layerLocks", layerLocks.load(), nullptr);
+    for (int i = 0; i < slotCount; i++)
+        if (slots.wav[i].getSize()) {
+            t.setProperty(slotKeys[i], slots.wav[i], nullptr);
+            t.setProperty(slotNameKeys[i], slots.name[i], nullptr);
+        }
     if (custom) {
         t.setProperty("custom", patchName, nullptr);
         for (int i = 0; i < paramCount; i++)
@@ -46,7 +75,7 @@ static bool readValue(const var &value, int i, float &out) {
     out = x;
     return true;
 }
-bool Snare::restore(const ValueTree &t) {
+bool Snare::restore(const ValueTree &t, bool *replaced) {
     if (!t.hasType(stateType))
         return false;
     // Rebuild by stable host ID. Unknown fields never reach APVTS.
@@ -66,11 +95,32 @@ bool Snare::restore(const ValueTree &t) {
     }
     if (std::none_of(seen.begin(), seen.end(), [](bool b) { return b; }))
         return false;
+    Slots next;
+    for (int i = 0; i < slotCount; i++) {
+        const auto &data = t[slotKeys[i]];
+        if (data.isVoid())
+            continue;
+        const auto *block = data.getBinaryData();
+        if (!block || (int64)block->getSize() > Slots::maxSize)
+            return false;
+        next.wav[i] = *block;
+        next.name[i] = t[slotNameKeys[i]].toString().substring(0, 128);
+    }
     ValueTree clean(stateType);
     for (int i = 0; i < paramCount; ++i)
         clean.appendChild(ValueTree("PARAM", {{"id", specs[i].id}, {"value", known[i]}}), nullptr);
     {
         const ScopedLock guard(patchLock);
+        bool swapped = false, same = true;
+        for (int i = 0; i < slotCount; i++) {
+            const bool equal = slots.wav[i] == next.wav[i];
+            same &= equal;
+            swapped |= slots.wav[i].getSize() && !equal;
+        }
+        if (!same && !useSlots(std::move(next)))
+            return false;
+        if (replaced)
+            *replaced = swapped;
         program = jlimit(0, factoryCount - 1, int(t["patch"]));
         locks = int(t.getProperty("locks", defaultLocks)) & ((1 << paramCount) - 1);
         layerLocks = int(t["layerLocks"]) & ((1 << layerCount) - 1);
@@ -106,16 +156,16 @@ bool Snare::savePatch(const File &file) {
     changed();
     return true;
 }
-bool Snare::openPatch(const File &file) {
+bool Snare::openPatch(const File &file, bool *replaced) {
     MemoryBlock bytes;
-    if (file.getSize() < 8 || file.getSize() > 1024 * 1024 || !file.loadFileAsData(bytes) ||
+    if (file.getSize() < 8 || file.getSize() > 34 * 1024 * 1024 || !file.loadFileAsData(bytes) ||
         bytes.getSize() < 8 || memcmp(bytes.getData(), header, 4))
         return false;
     auto t = StateReader::read((const char *)bytes.getData() + 4, bytes.getSize() - 4);
     if (!t.isValid())
         return false;
     t.setProperty("custom", file.getFileNameWithoutExtension(), nullptr);
-    if (!restore(t))
+    if (!restore(t, replaced))
         return false;
     {
         const ScopedLock guard(patchLock);

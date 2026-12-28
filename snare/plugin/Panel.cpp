@@ -48,7 +48,10 @@ void Panel::timerCallback() {
     if (rev != k.revision) {
         rev = k.revision;
         rate = k.rate;
-        scope.reset(ps_new((uint32_t)rate));
+        const ScopedLock l(k.patchLock);
+        scope = k.slots.make(rate);
+        for (int i = 0; i < slotCount; i++)
+            slotNames[i] = k.slots.name[i];
         sound = true;
     }
     auto next = k.values();
@@ -317,6 +320,14 @@ void Panel::mouseDown(const MouseEvent &e) {
             return;
         }
     }
+    for (int i = 0; view == waveView && i < slotCount; i++)
+        if (slotBox(i).contains(x, y)) {
+            if (slotNames[i].isNotEmpty() && slotCross(i).contains(x, y))
+                loadWav(i, File());
+            else
+                chooseWav(i);
+            return;
+        }
     if (startGrip(x, y))
         return;
     if (y >= 12 && y < 34) {

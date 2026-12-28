@@ -1,6 +1,7 @@
 //! Stereo snare voice: a crack, a tuned skin and wires that react to it.
 //! `Voice` never allocates after construction.
 mod room;
+mod sample;
 mod skin;
 #[cfg(feature = "vst")]
 mod vst;
@@ -107,15 +108,16 @@ fn mix(seed: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// Stick attack: a noise burst and a short falling chirp.
+/// Stick attack: a recording, or a noise burst with a short falling chirp.
 #[derive(Default)]
 struct Crack {
     rng: Rng,
     gain: f32,
     noise: f32,
     rate: f32,
-    index: f32,
+    index: usize,
     len: f32,
+    factor: usize,
     phase: f32,
     sweep: f32,
     fall: f32,
@@ -127,7 +129,9 @@ struct Crack {
     fade: f32,
 }
 impl Crack {
-    fn hit(&mut self, gain: f32, velocity: f32, rate: f32, host: f32, seed: u64) {
+    fn hit(&mut self, gain: f32, velocity: f32, host: f32, factor: usize, seed: u64) {
+        let rate = host * factor as f32;
+        self.factor = factor;
         self.carry = self.last;
         self.fade = 1.;
         self.rng = Rng::new(seed);
@@ -137,14 +141,19 @@ impl Crack {
         // Equal noise density at every rate.
         self.noise = 0.3 * (rate / 48000.).sqrt();
         self.rate = rate;
-        self.index = 0.;
+        self.index = 0;
         self.len = rate * (0.004 + 0.008 * velocity);
         self.phase = 0.;
         self.sweep = (host * 0.4).min(3900.) - 480.;
         self.fall = (-1. / (rate * 0.0016)).exp();
     }
-    fn next(&mut self) -> f32 {
-        self.last = self.burst();
+    fn next(&mut self, recording: &[f32]) -> f32 {
+        self.last = if recording.is_empty() {
+            self.burst()
+        } else {
+            sample::at(recording, self.index, self.factor) * self.gain
+        };
+        self.index = self.index.saturating_add(1);
         if self.fade > 0. {
             self.last += self.carry * self.fade;
             self.fade -= 1000. / self.rate;
@@ -152,16 +161,16 @@ impl Crack {
         self.last
     }
     fn burst(&mut self) -> f32 {
-        if self.index >= self.len {
+        let at = self.index as f32;
+        if at >= self.len {
             return 0.;
         }
-        let env = (1. - self.index / self.len).powi(4);
+        let env = (1. - at / self.len).powi(4);
         let noise = self.rng.next();
         self.smooth += self.edge * (noise - self.smooth);
         let y = 0.58 * self.phase.sin() + self.noise * (noise - self.smooth);
         self.phase = (self.phase + TAU * (480. + self.sweep) / self.rate) % TAU;
         self.sweep *= self.fall;
-        self.index += 1.;
         y * env * self.gain
     }
 }
@@ -271,6 +280,9 @@ pub struct Voice {
     wires: wires::Wires,
     drive: [Drive; 2],
     room: room::Room,
+    /// Recordings that replace the synthetic crack and the wire noise.
+    crack_wav: Vec<f32>,
+    wires_wav: Vec<f32>,
     wires_level: f32,
     mix: Mix,
     target: Mix,
@@ -300,6 +312,8 @@ impl Voice {
             wires: Default::default(),
             drive: Default::default(),
             room: room::Room::new(rate as f32),
+            crack_wav: Vec::new(),
+            wires_wav: Vec::new(),
             wires_level: 0.,
             mix: Default::default(),
             target: Default::default(),
@@ -312,6 +326,18 @@ impl Voice {
             tail: [0.; 2],
             fade: 0.,
         })
+    }
+    /// Replace the synthetic crack with the first 24 ms of a recording.
+    /// Allocates: call it before playing, not on the audio thread.
+    pub fn set_crack(&mut self, input: &[f32], rate: u32) -> Result<(), &'static str> {
+        self.crack_wav = sample::crack(input, rate, self.rate as u32)?;
+        Ok(())
+    }
+    /// Replace the wire noise with up to 1 s of a recording. Filters, rattle
+    /// and decay shape it like the noise. Allocates, see `set_crack`.
+    pub fn set_wires(&mut self, input: &[f32], rate: u32) -> Result<(), &'static str> {
+        self.wires_wav = sample::wires(input, rate, self.rate as u32)?;
+        Ok(())
     }
     /// Bits CRACK, SKIN and WIRES select the audible layers, 0 plays all.
     /// A muted skin still drives the wires.
@@ -377,10 +403,13 @@ impl Voice {
         let gain = |power: f32| (velocity.powf(power) * level).max(1e-6);
         self.skin.hit(&q, gain(1.), rate, self.rate);
         self.crack
-            .hit(q.crack * gain(1.6), velocity, rate, self.rate, base ^ 1);
+            .hit(q.crack * gain(1.6), velocity, self.rate, factor, base ^ 1);
         let dark = 1.5 * (1. - velocity);
         self.wires
-            .hit(&q, gain(1.3), dark, rate, self.rate, [base ^ 2, base ^ 3]);
+            .hit(&q, gain(1.3), dark, self.rate, factor, [base ^ 2, base ^ 3]);
+        if !self.wires_wav.is_empty() {
+            self.wires.use_recording(&q, dark);
+        }
 
         self.wires_level = q.wires;
         self.set_layers();
@@ -435,9 +464,9 @@ impl Voice {
         let mix = self.mix;
         let mut frame = [[0.; 4]; 2];
         for k in 0..self.factor {
-            let crack = self.crack.next();
+            let crack = self.crack.next(&self.crack_wav);
             let skin = self.skin.next();
-            let wires = self.wires.next(self.skin.motion());
+            let wires = self.wires.next(self.skin.motion(), &self.wires_wav);
             let centre = crack * mix.crack + skin * mix.skin;
             for (c, out) in frame.iter_mut().enumerate() {
                 let x = centre + wires[c] * mix.wires;

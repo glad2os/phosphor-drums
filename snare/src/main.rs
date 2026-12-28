@@ -4,7 +4,7 @@ use std::{
     error::Error,
     fmt::Write as _,
     fs::File,
-    io::{BufWriter, Write as _},
+    io::{BufReader, BufWriter, Write as _},
     path::{Path, PathBuf},
 };
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -17,7 +17,9 @@ Output is stereo 32-bit float WAV. Existing files are protected.
 Options:
   --model 909|skin|808|fm (default 909)
   --velocity 0..1 (default 1) --seed INTEGER (default 1)
-  --rate 8000..384000 (default 48000)";
+  --rate 8000..384000 (default 48000)
+  --crack-wav FILE.wav (first 24 ms replace the synthetic crack)
+  --wires-wav FILE.wav (up to 1 s replaces the wire noise)";
 
 fn help() -> String {
     let mut text = HELP.to_string();
@@ -43,8 +45,7 @@ fn name(model: Model) -> &'static str {
 /// A sequence of (seconds, velocity) hits.
 type Hits = Vec<(f64, f32)>;
 
-fn render(p: &Params, hits: &Hits, rate: u32, seed: u64) -> Result<[Vec<f32>; 2]> {
-    let mut voice = Voice::new(rate, seed)?;
+fn render(voice: &mut Voice, p: &Params, hits: &Hits, rate: u32) -> Result<[Vec<f32>; 2]> {
     let mut out = [Vec::new(), Vec::new()];
     for (i, &(_, velocity)) in hits.iter().enumerate() {
         let left = voice.hit(p, velocity)?;
@@ -58,6 +59,10 @@ fn render(p: &Params, hits: &Hits, rate: u32, seed: u64) -> Result<[Vec<f32>; 2]
         voice.render(&mut l[start..], &mut r[start..]);
     }
     Ok(out)
+}
+fn read(path: &str) -> Result<(Vec<f32>, u32)> {
+    let file = File::open(path).map_err(|e| format!("{path}: {e}"))?;
+    phosphor_core::read_mono(BufReader::new(file)).map_err(|e| format!("{path}: {e}").into())
 }
 fn save(path: &Path, audio: &[Vec<f32>; 2], rate: u32) -> Result<()> {
     let spec = WavSpec {
@@ -183,7 +188,7 @@ fn audition(dir: &Path, rate: u32) -> Result<()> {
         "# Phosphor Snare audition\n\n{rate} Hz, stereo, 32-bit float, seed {SEED}. Options are for `snare synth`; controls not listed have the start values below.\n\nPeak and RMS are measured on the file, RMS over the first 200 ms.\n\n| File | What | Velocity | Options | Peak dBFS | RMS dBFS | ms |\n|---|---|---|---|---:|---:|---:|\n"
     );
     for t in &list {
-        let audio = render(&t.p, &t.hits, rate, SEED)?;
+        let audio = render(&mut Voice::new(rate, SEED)?, &t.p, &t.hits, rate)?;
         save(&dir.join(&t.file), &audio, rate)?;
         let peak = audio.iter().flatten().fold(0f32, |a, v| a.max(v.abs()));
         let n = audio[0].len().min(rate as usize / 5);
@@ -228,11 +233,14 @@ fn run() -> Result<()> {
     };
     let mut out = PathBuf::from(if synth { "snare.wav" } else { "audition" });
     let (mut p, mut velocity, mut seed, mut rate) = (Params::default(), 1f32, SEED, RATE);
+    let (mut crack, mut wires) = (None, None);
     while let Some(key) = args.next() {
         let v = args.next().ok_or(format!("missing value for {key}"))?;
         match key.as_str() {
             "-o" => out = v.into(),
             "--rate" => rate = v.parse()?,
+            "--crack-wav" if synth => crack = Some(read(&v)?),
+            "--wires-wav" if synth => wires = Some(read(&v)?),
             "--velocity" if synth => velocity = v.parse()?,
             "--seed" if synth => seed = v.parse()?,
             "--model" if synth => {
@@ -258,7 +266,14 @@ fn run() -> Result<()> {
     if !synth {
         return audition(&out, rate);
     }
-    let audio = render(&p, &vec![(0., velocity)], rate, seed)?;
+    let mut voice = Voice::new(rate, seed)?;
+    if let Some((x, from)) = &crack {
+        voice.set_crack(x, *from)?;
+    }
+    if let Some((x, from)) = &wires {
+        voice.set_wires(x, *from)?;
+    }
+    let audio = render(&mut voice, &p, &vec![(0., velocity)], rate)?;
     save(&out, &audio, rate)?;
     println!(
         "{}  {:.0} ms",

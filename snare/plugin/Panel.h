@@ -18,7 +18,7 @@ struct Panel final : juce::AudioProcessorEditor, private juce::Timer, juce::File
     uint32_t lastLocks = 0;
     bool custom = false, invalid = false, draggingWav = false;
     float from = 0;
-    juce::String userName, notice;
+    juce::String userName, notice, slotNames[slotCount];
     std::unique_ptr<juce::FileChooser> picker;
 
     // A private engine draws the graphs and exports WAVs with the fixed seed.
@@ -75,6 +75,11 @@ struct Panel final : juce::AudioProcessorEditor, private juce::Timer, juce::File
     static juce::Rectangle<int> modelButton(int i);
     static juce::Rectangle<int> soloButton(int layer);
     static juce::Rectangle<int> lockButton(int layer);
+    /// WAV slots on the WAVE tab, with a cross to clear a loaded file.
+    static juce::Rectangle<int> slotBox(int slot);
+    static juce::Rectangle<int> slotCross(int slot);
+    void chooseWav(int slot);
+    void loadWav(int slot, const juce::File &file);
     int gx(int x) const;
     int gy(int y) const;
     int knob(int x, int y) const;
@@ -113,7 +118,7 @@ struct Panel final : juce::AudioProcessorEditor, private juce::Timer, juce::File
     juce::PopupMenu presetMenu(const Library::List &files);
     void showPresets();
     bool isInterestedInFileDrag(const juce::StringArray &a) override;
-    void filesDropped(const juce::StringArray &a, int, int) override;
+    void filesDropped(const juce::StringArray &a, int x, int y) override;
 
     // Tool row.
     enum Tool { randomTool, saveTool, loadTool, folderTool, dragTool, exportTool, zoomTool, toolCount };

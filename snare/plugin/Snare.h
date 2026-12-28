@@ -5,7 +5,7 @@
 struct Hit;
 extern "C" {
 struct Engine;
-Engine *ps_new(uint32_t rate);
+Engine *ps_new(uint32_t rate, const void *crack, size_t crackSize, const void *wires, size_t wiresSize);
 void ps_free(Engine *);
 void ps_reset(Engine *);
 void ps_transfer(Engine *next, const Engine *old);
@@ -54,12 +54,29 @@ struct Patch {
     const char *name;
     Values v;
 };
-inline constexpr Patch presets[] = {{"START",
-                                     {
+inline constexpr Patch presets[] = {
+    {"START",
+     {
 #define PS_PARAM(field, name, unit, min, max, step, start) start,
 #include "Parameters.def"
 #undef PS_PARAM
-                                     }}};
+     }},
+    // Same order as Parameters.def, a line per page. The model comes last.
+    {"PARLOUR", {196,  5,   22, 120, .45, .45, .3,  .5,
+                 .85,  .3,  .45, 165, 2600, 2.8, .25, .3,
+                 5,    .05, 3,  .12, 0,   .15, 1, -2, 0}},
+    {"SQUELCH", {178,  2,   14, 105, .35, .62, .25, .75,
+                 .95,  .1,  .3, 145, 4300, 2.4, .4,  .15,
+                 9,    .12, 6,  0,   0,   .1,  1, -5.5, 2}},
+    {"GIRDER", {164,  9,   30, 175, .3,  .55, .5,  .8,
+                1.05, .35, .35, 260, 2900, 3.6, .3,  .4,
+                13,   .1,  9,  .45, 170, .15, 1, -10.5, 0}},
+    {"MEMBRANE", {204, 3,   18, 210, .35, .4,  .45, .7,
+                  .75, .75, .5, 180, 3400, 4,   .35, .35,
+                  3,   0,   2,  .18, 0,   .3,  1, -1, 1}},
+    {"TIN", {262,  6,   16, 130, .25, .7,  .4,  .55,
+             .6,   .2,  .6, 110, 5200, 2,   .45, .25,
+             8,    -.1, 5,  .1,  0,   .15, 1, -4, 3}}};
 inline constexpr int factoryCount = (int)std::size(presets);
 inline constexpr const char *modelNames[] = {"909", "SKIN", "808", "FM"};
 
@@ -81,6 +98,8 @@ inline juce::String displayValue(int i, float v) {
         return juce::String(1 << juce::jlimit(0, 2, juce::roundToInt(v))) + "X";
     if (i == param::gate && v == 0)
         return "OFF";
+    if (std::abs(v) < specs[i].step * .5f)
+        v = 0; // never "-0.00"
     return juce::String(v, specs[i].step < .1f ? 2 : specs[i].step < 1 ? 1 : 0) + specs[i].unit;
 }
 inline juce::NormalisableRange<float> makeRange(int i) {
@@ -99,6 +118,21 @@ inline juce::NormalisableRange<float> makeRange(int i) {
                 return juce::jlimit(a, b, a + step * std::round((x - a) / step));
             }};
 }
+
+// Optional WAV files that replace the synthetic crack and the wire noise.
+enum Slot { crackSlot, wiresSlot, slotCount };
+inline constexpr const char *slotKeys[slotCount] = {"crackWav", "wiresWav"};
+inline constexpr const char *slotNameKeys[slotCount] = {"crackName", "wiresName"};
+struct Slots {
+    static constexpr juce::int64 maxSize = 16 * 1024 * 1024;
+    juce::MemoryBlock wav[slotCount];
+    juce::String name[slotCount];
+    Handle make(int rate) const {
+        return Handle(ps_new((uint32_t)rate, wav[0].getData(), wav[0].getSize(), wav[1].getData(),
+                             wav[1].getSize()),
+                      ps_free);
+    }
+};
 
 struct Snare final : juce::AudioProcessor {
     static juce::AudioProcessorValueTreeState::ParameterLayout layout() {
@@ -125,8 +159,9 @@ struct Snare final : juce::AudioProcessor {
     // Solo is a listening aid: it is neither saved nor exported.
     std::atomic<int> solo{0};
     std::atomic<int> locks{defaultLocks}, layerLocks{0}, zoom{100};
-    // Guards the engine swap and the preset name, file and reference below.
+    // Guards the engine swap, the slots and the preset name, file and reference below.
     juce::CriticalSection patchLock;
+    Slots slots;
     Handle engine{nullptr, ps_free};
     juce::String patchName;
     juce::File patchFile;
@@ -154,16 +189,23 @@ struct Snare final : juce::AudioProcessor {
     void prepareToPlay(double sr, int) override {
         const juce::ScopedLock l(patchLock);
         const int requested = juce::jlimit(8000, 384000, juce::roundToInt(sr));
-        Handle next(ps_new((uint32_t)requested), ps_free);
+        install(slots.make(requested), requested);
+    }
+    /// Swap the engine. The old one is freed outside the audio lock.
+    void install(Handle next, int sr) {
         {
             const juce::ScopedLock guard(getCallbackLock());
             if (next && engine)
                 ps_transfer(next.get(), engine.get());
             engine.swap(next);
         }
-        rate = requested;
+        rate = sr;
         revision++;
     }
+    /// Build an engine with these slots. A bad WAV leaves everything unchanged.
+    bool useSlots(Slots next);
+    /// Load a WAV into a slot; an empty File clears it.
+    bool setSlot(int slot, const juce::File &file);
     void releaseResources() override { reset(); }
     void reset() override {
         const juce::ScopedLock guard(getCallbackLock());
@@ -236,10 +278,11 @@ struct Snare final : juce::AudioProcessor {
     }
 
     void changed();
-    bool restore(const juce::ValueTree &t);
+    bool restore(const juce::ValueTree &t, bool *replaced = nullptr);
     juce::ValueTree snapshot();
     bool savePatch(const juce::File &file);
-    bool openPatch(const juce::File &file);
+    /// `replaced` reports that a loaded WAV was changed or removed.
+    bool openPatch(const juce::File &file, bool *replaced = nullptr);
     void getStateInformation(juce::MemoryBlock &dest) override;
     void setStateInformation(const void *ptr, int bytes) override;
 

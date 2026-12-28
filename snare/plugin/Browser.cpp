@@ -32,8 +32,9 @@ int Panel::selectedIndex(const Library::List &files) const {
     return match >= 0 && k.patchFile == File() ? match : -1;
 }
 bool Panel::loadPreset(const File &file) {
-    const bool ok = k.openPatch(file);
-    notice = ok ? "" : "BAD PRESET";
+    bool replaced = false;
+    const bool ok = k.openPatch(file, &replaced);
+    notice = !ok ? "BAD PRESET" : replaced ? "WAV REPLACED" : "";
     return ok;
 }
 bool Panel::selectPatch(int index, const Library::List &files) {
@@ -120,15 +121,22 @@ void Panel::showPresets() {
                        });
 }
 bool Panel::isInterestedInFileDrag(const StringArray &a) {
-    return a.size() == 1 && (File(a[0]).isDirectory() || a[0].endsWithIgnoreCase(".psnare"));
+    return a.size() == 1 && (File(a[0]).isDirectory() || a[0].endsWithIgnoreCase(".psnare") ||
+                             a[0].endsWithIgnoreCase(".wav"));
 }
-void Panel::filesDropped(const StringArray &a, int, int) {
+// A WAV goes to WIRES unless it lands on a CRACK control.
+void Panel::filesDropped(const StringArray &a, int x, int y) {
     if (!isInterestedInFileDrag(a))
         return;
     const File f(a[0]);
     if (f.isDirectory())
         useFolder(f);
-    else
+    else if (f.hasFileExtension("wav")) {
+        const Point<int> at{gx(x), gy(y)};
+        const bool crack = soloButton(crackLayer).contains(at) || lockButton(crackLayer).contains(at) ||
+                           (view == waveView && slotBox(crackSlot).contains(at));
+        loadWav(crack ? crackSlot : wiresSlot, f);
+    } else
         loadPreset(f);
     timerCallback();
     repaint();

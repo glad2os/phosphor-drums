@@ -319,6 +319,12 @@ fn seeds_and_cli() {
     assert_eq!((spec.channels, spec.bits_per_sample), (2, 32));
     assert_eq!(spec.sample_format, hound::SampleFormat::Float);
 
+    // A render can feed both slots.
+    let args = ["--crack-wav", "a.wav", "--wires-wav", "a.wav"];
+    let wav = [&["synth", "--seed", "7", "-o", "d.wav"], &args[..]].concat();
+    assert!(run(&wav).status.success());
+    assert_ne!(read("a.wav"), read("d.wav"));
+
     let before = read("a.wav");
     for args in [
         &["synth", "-o", "a.wav"][..],
@@ -330,6 +336,7 @@ fn seeds_and_cli() {
         &["synth", "--model", "707", "-o", "x.wav"],
         &["synth", "--gate", "-1", "-o", "x.wav"],
         &["synth", "--nothing", "1", "-o", "x.wav"],
+        &["synth", "--crack-wav", "missing.wav", "-o", "x.wav"],
         &["nothing"],
     ] {
         let out = run(args);
@@ -584,4 +591,115 @@ fn control_changes_under_a_tail_do_not_click() {
             }
         }
     }
+}
+
+/// Noise burst that starts after a silent gap.
+fn recording(rate: u32, ms: usize) -> Vec<f32> {
+    let mut x = vec![0.; 1000];
+    let mut state = 1u32;
+    x.extend((0..rate as usize * ms / 1000).map(|i| {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        let env = (-(i as f32) / (0.15 * rate as f32)).exp();
+        0.3 * env * (state as i32 as f32 / 2147483648.)
+    }));
+    x
+}
+
+#[test]
+fn recordings_replace_crack_and_noise() {
+    let p = Params {
+        vary: 0.,
+        decay: 1000.,
+        ..Default::default()
+    };
+    for from in [44100, 48000, 96000] {
+        let mut v = Voice::new(48000, 1).unwrap();
+        v.set_crack(&recording(from, 500), from).unwrap();
+        v.set_wires(&recording(from, 3000), from).unwrap();
+        let mut take = |solo| {
+            v.solo(solo);
+            let n = v.hit(&p, 1.).unwrap();
+            play(&mut v, n)
+        };
+        // Leading silence is gone, the crack lasts 24 ms, the wires up to 1 s.
+        let [crack, r] = take(CRACK);
+        assert_eq!(crack, r);
+        assert!(rms(&crack[..240]) > 0.05);
+        assert!(rms(&crack[1400..4000]) < 0.002);
+        let [wires, r] = take(WIRES);
+        assert_ne!(wires, r);
+        assert!(rms(&wires[14400..19200]) > 1e-4);
+        // The same recording gives the same hit: no random noise is left.
+        assert_eq!(take(WIRES)[0], wires);
+        // Its level is close to the noise.
+        let noise = hit(&p, 1., 48000, 1, WIRES);
+        let change = ratio_db(rms(&wires[..2400]), rms(&noise[0][..2400]));
+        assert!(change.abs() < 6., "{from}: {change} dB");
+        // The skin does not depend on the slots.
+        assert_eq!(take(SKIN)[0], hit(&p, 1., 48000, 1, SKIN)[0]);
+    }
+}
+
+#[test]
+fn recordings_keep_the_other_rules() {
+    let x = recording(44100, 800);
+    let voice = || {
+        let mut v = Voice::new(48000, 1).unwrap();
+        v.set_crack(&x, 44100).unwrap();
+        v.set_wires(&x, 44100).unwrap();
+        v
+    };
+    // Mono without spread, silent wires on a still skin, limits at full level.
+    let p = Params {
+        spread: 0.,
+        ..Default::default()
+    };
+    let mut v = voice();
+    v.hit(&p, 1.).unwrap();
+    let [l, r] = play(&mut v, 9600);
+    assert_eq!(l, r);
+    let loud = Params {
+        crack: 2.,
+        wires: 2.,
+        drive: 30.,
+        grit: 30.,
+        output: 0.,
+        spread: 1.,
+        room: 1.,
+        ..Default::default()
+    };
+    for quality in [0., 1., 2.] {
+        let q = Params { quality, ..loud };
+        let mut v = voice();
+        let n = v.hit(&q, 1.).unwrap();
+        let out = play(&mut v, n);
+        assert!(out.iter().flatten().all(|x| x.is_finite() && x.abs() <= 1.));
+    }
+    // A new hit fades the old recording instead of cutting it.
+    for at in (100..4000).step_by(97) {
+        let q = Params {
+            vary: 0.,
+            color: 500.,
+            width: 3.,
+            air: 0.,
+            ..Default::default()
+        };
+        let mut single = voice();
+        single.solo(WIRES);
+        single.hit(&q, 1.).unwrap();
+        let limit = step(&play(&mut single, 9600)[0]);
+        let mut v = voice();
+        v.solo(WIRES);
+        v.hit(&q, 1.).unwrap();
+        let mut out = play(&mut v, at)[0].clone();
+        v.hit(&q, 1.).unwrap();
+        out.extend(&play(&mut v, 480)[0]);
+        assert!(step(&out[at - 1..]) < 1.5 * limit, "at {at}");
+    }
+    let mut v = voice();
+    for bad in [&[][..], &[0.; 100], &[f32::NAN; 10]] {
+        assert!(v.set_crack(bad, 44100).is_err());
+        assert!(v.set_wires(bad, 44100).is_err());
+    }
+    assert!(v.set_wires(&x, 10).is_err());
 }
