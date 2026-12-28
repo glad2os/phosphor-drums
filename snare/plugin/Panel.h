@@ -17,6 +17,7 @@ struct Panel final : juce::AudioProcessorEditor, private juce::Timer, juce::File
     int failures = 0;
     uint32_t lastLocks = 0;
     bool custom = false, invalid = false, draggingWav = false;
+    bool draggingOut = false; // an external drag of our own WAV is under way
     float from = 0;
     juce::String userName, notice, slotNames[slotCount];
     std::unique_ptr<juce::FileChooser> picker;

@@ -518,6 +518,28 @@ fn room_is_stereo_and_survives_a_new_hit() {
     assert!(ratio_db(after, alone).abs() < 3., "{after} {alone}");
 }
 
+/// Room at zero forgets its echoes instead of playing them under a later hit.
+#[test]
+fn a_closed_room_does_not_replay_old_hits() {
+    for model in MODELS {
+        let roll = |first: f32| {
+            let mut v = Voice::new(48000, 1).unwrap();
+            let mut last = [Vec::new(), Vec::new()];
+            for room in [first, 0., 0.5] {
+                let p = Params {
+                    room,
+                    ..start(model)
+                };
+                v.hit(&p, 1.).unwrap();
+                last = play(&mut v, 5760);
+            }
+            last
+        };
+        // The third hit must not depend on the room of the first one.
+        assert_eq!(roll(0.5), roll(0.), "{model:?}");
+    }
+}
+
 #[test]
 fn gate_cuts_the_room() {
     for (rate, gate) in [(48000, 1.), (48000, 80.), (96000, 300.)] {

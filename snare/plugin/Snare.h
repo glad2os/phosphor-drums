@@ -132,6 +132,24 @@ struct Slots {
                              wav[1].getSize()),
                       ps_free);
     }
+    /// Like `make`, but a WAV that fails at this rate leaves its slot to the synth.
+    /// `bad` gets the bits of those slots.
+    Handle makePlayable(int rate, int &bad) const {
+        bad = 0;
+        auto engine = make(rate);
+        if (engine)
+            return engine;
+        Slots good;
+        for (int i = 0; i < slotCount; i++) {
+            Slots one;
+            one.wav[i] = wav[i];
+            if (one.make(rate))
+                good.wav[i] = wav[i];
+            else
+                bad |= 1 << i;
+        }
+        return good.make(rate);
+    }
 };
 
 struct Snare final : juce::AudioProcessor {
@@ -189,7 +207,10 @@ struct Snare final : juce::AudioProcessor {
     void prepareToPlay(double sr, int) override {
         const juce::ScopedLock l(patchLock);
         const int requested = juce::jlimit(8000, 384000, juce::roundToInt(sr));
-        install(slots.make(requested), requested);
+        // A short WAV may fit one rate and not another. Keep it for the next change.
+        int bad = 0;
+        if (auto next = slots.makePlayable(requested, bad))
+            install(std::move(next), requested);
     }
     /// Swap the engine. The old one is freed outside the audio lock.
     void install(Handle next, int sr) {
@@ -202,8 +223,9 @@ struct Snare final : juce::AudioProcessor {
         rate = sr;
         revision++;
     }
-    /// Build an engine with these slots. A bad WAV leaves everything unchanged.
-    bool useSlots(Slots next);
+    /// Build an engine with these slots, `bad` gets the bits of those that do not play.
+    /// If one of the `required` slots is bad, everything stays unchanged.
+    bool useSlots(Slots next, int required, int &bad);
     /// Load a WAV into a slot; an empty File clears it.
     bool setSlot(int slot, const juce::File &file);
     void releaseResources() override { reset(); }
@@ -281,7 +303,7 @@ struct Snare final : juce::AudioProcessor {
     bool restore(const juce::ValueTree &t, bool *replaced = nullptr);
     juce::ValueTree snapshot();
     bool savePatch(const juce::File &file);
-    /// `replaced` reports that a loaded WAV was changed or removed.
+    /// `replaced` reports that a loaded WAV was changed or removed, or that a new one does not play.
     bool openPatch(const juce::File &file, bool *replaced = nullptr);
     void getStateInformation(juce::MemoryBlock &dest) override;
     void setStateInformation(const void *ptr, int bytes) override;

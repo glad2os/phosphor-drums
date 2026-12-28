@@ -110,10 +110,23 @@ static bool testSlots(Snare &p, Panel &ui, const File &root) {
     REQUIRE(size(crackSlot) && size(wiresSlot));
     REQUIRE(ui.loadPreset(plain) && ui.notice == "WAV REPLACED" && !size(crackSlot) && !size(wiresSlot));
     REQUIRE(ui.loadPreset(preset) && ui.notice.isEmpty() && renderHit(p) == both);
-    // A broken file inside a state is refused as a whole.
+    // A broken file inside a state only silences its own slot.
     auto t = p.snapshot();
     t.setProperty(slotKeys[wiresSlot], MemoryBlock("RIFF", 4), nullptr);
-    REQUIRE(!p.restore(t) && renderHit(p) == both);
+    t.getChildWithProperty("id", "tune").setProperty("value", 220.f, nullptr);
+    bool replaced = false;
+    REQUIRE(p.restore(t, &replaced) && replaced && std::abs(p.values()[param::tune] - 220) < .01f);
+    ui.timerCallback();
+    REQUIRE(ui.notice == "BAD WAV" && !ui.wave[0].empty());
+    p.setCurrentProgram(0);
+    REQUIRE(renderHit(p) == stick);
+    // A WAV dragged out of this window does not come back into a slot.
+    REQUIRE(ui.loadPreset(preset));
+    ui.draggingOut = true;
+    REQUIRE(!ui.isInterestedInFileDrag({x.getFullPathName()}));
+    drop(x, {300, 120});
+    REQUIRE(size(wiresSlot) == y.getSize());
+    ui.draggingOut = false;
     // The crosses clear the slots.
     for (int i = 0; i < slotCount; i++) {
         ui.timerCallback();
@@ -127,6 +140,50 @@ static bool testSlots(Snare &p, Panel &ui, const File &root) {
     p.setCurrentProgram(0);
     REQUIRE(renderHit(p) == dry);
     std::cout << "WAV slots OK\n";
+    return true;
+}
+// Two samples at 96 kHz are too short for a slot at lower rates.
+static bool testShortWav(Snare &p, Panel &ui, const File &root) {
+    const auto click = root.getChildFile("Click.wav"), stick = root.getChildFile("Stick.wav");
+    {
+        std::unique_ptr<AudioFormatWriter> writer(
+            WavAudioFormat().createWriterFor(new FileOutputStream(click), 96000, 1, 32, {}, 0));
+        const float samples[] = {1, -.5f};
+        const float *chans[] = {samples, nullptr};
+        REQUIRE(writer && writer->writeFromFloatArrays(chans, 1, 2));
+    }
+    p.setCurrentProgram(0);
+    p.prepareToPlay(44100, 512);
+    REQUIRE(!p.setSlot(crackSlot, click) && p.setSlot(wiresSlot, stick));
+    const auto low = renderHit(p);
+    p.prepareToPlay(96000, 512);
+    REQUIRE(p.setSlot(crackSlot, click));
+    const auto high = renderHit(p);
+
+    // The slot falls back to the synthetic crack, WIRES go on, the file stays.
+    p.prepareToPlay(44100, 512);
+    REQUIRE(renderHit(p) == low);
+    ui.timerCallback();
+    REQUIRE(ui.notice == "BAD WAV" && !ui.wave[0].empty());
+    p.prepareToPlay(96000, 512);
+    REQUIRE(renderHit(p) == high);
+
+    // Hosts may load the state before they set the rate.
+    MemoryBlock bytes;
+    p.getStateInformation(bytes);
+    Snare other;
+    other.setStateInformation(bytes.getData(), (int)bytes.getSize());
+    other.prepareToPlay(96000, 512);
+    REQUIRE(renderHit(other) == high);
+
+    // Two files that do not play can still be cleared one by one.
+    REQUIRE(p.setSlot(wiresSlot, click));
+    p.prepareToPlay(48000, 512);
+    REQUIRE(p.setSlot(crackSlot, File()) && p.setSlot(wiresSlot, File()));
+    ui.notice = String();
+    ui.timerCallback();
+    REQUIRE(ui.notice.isEmpty());
+    std::cout << "WAV slots after a rate change OK\n";
     return true;
 }
 static bool testPanel(bool screenshots) {
@@ -346,7 +403,7 @@ static bool testPanel(bool screenshots) {
         for (int c = 0; c < 2; c++)
             REQUIRE(!memcmp(file.getReadPointer(c), midi.getReadPointer(c), (size_t)n * sizeof(float)));
     }
-    REQUIRE(testSlots(p, ui, root));
+    REQUIRE(testSlots(p, ui, root) && testShortWav(p, ui, root));
     // Mono hosts get the average of both channels.
     AudioBuffer<float> mono(1, 2048);
     MidiBuffer note;

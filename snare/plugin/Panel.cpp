@@ -49,7 +49,10 @@ void Panel::timerCallback() {
         rev = k.revision;
         rate = k.rate;
         const ScopedLock l(k.patchLock);
-        scope = k.slots.make(rate);
+        int bad = 0;
+        scope = k.slots.makePlayable(rate, bad);
+        if (bad)
+            notice = "BAD WAV";
         for (int i = 0; i < slotCount; i++)
             slotNames[i] = k.slots.name[i];
         sound = true;

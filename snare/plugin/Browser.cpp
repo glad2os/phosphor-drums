@@ -121,8 +121,10 @@ void Panel::showPresets() {
                        });
 }
 bool Panel::isInterestedInFileDrag(const StringArray &a) {
-    return a.size() == 1 && (File(a[0]).isDirectory() || a[0].endsWithIgnoreCase(".psnare") ||
-                             a[0].endsWithIgnoreCase(".wav"));
+    // JUCE also offers this window the WAV that is being dragged out of it.
+    return !draggingOut && a.size() == 1 &&
+           (File(a[0]).isDirectory() || a[0].endsWithIgnoreCase(".psnare") ||
+            a[0].endsWithIgnoreCase(".wav"));
 }
 // A WAV goes to WIRES unless it lands on a CRACK control.
 void Panel::filesDropped(const StringArray &a, int x, int y) {

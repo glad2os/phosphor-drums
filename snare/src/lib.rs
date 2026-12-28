@@ -479,6 +479,9 @@ impl Voice {
             for (y, wet) in y.iter_mut().zip(wet) {
                 *y = limit(*y + wet * mix.room);
             }
+        } else {
+            // Frozen echoes would play under a later hit. Free once cleared.
+            self.room.clear();
         }
         self.left -= 1;
         let end = (self.left as f32 * 200. / self.rate).min(1.);

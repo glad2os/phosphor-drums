@@ -3,10 +3,10 @@ using namespace juce;
 // Preset file: this header, then the same ValueTree as the host state.
 static constexpr char header[] = "PS10";
 
-bool Snare::useSlots(Slots next) {
+bool Snare::useSlots(Slots next, int required, int &bad) {
     const ScopedLock guard(patchLock);
-    auto fresh = next.make(rate);
-    if (!fresh)
+    auto fresh = next.makePlayable(rate, bad);
+    if (!fresh || (bad & required))
         return false;
     slots = std::move(next);
     install(std::move(fresh), rate);
@@ -22,7 +22,8 @@ bool Snare::setSlot(int slot, const File &file) {
             return false;
         next.name[slot] = file.getFileNameWithoutExtension().substring(0, 128);
     }
-    if (!useSlots(std::move(next)))
+    int bad = 0;
+    if (!useSlots(std::move(next), 1 << slot, bad))
         return false;
     changed();
     return true;
@@ -117,10 +118,13 @@ bool Snare::restore(const ValueTree &t, bool *replaced) {
             same &= equal;
             swapped |= slots.wav[i].getSize() && !equal;
         }
-        if (!same && !useSlots(std::move(next)))
+        // A bad WAV must not take the other settings down. It stays in its slot: the host
+        // may load the state first and set the rate that suits the file later.
+        int bad = 0;
+        if (!same && !useSlots(std::move(next), 0, bad))
             return false;
         if (replaced)
-            *replaced = swapped;
+            *replaced = swapped || bad;
         program = jlimit(0, factoryCount - 1, int(t["patch"]));
         locks = int(t.getProperty("locks", defaultLocks)) & ((1 << paramCount) - 1);
         layerLocks = int(t["layerLocks"]) & ((1 << layerCount) - 1);

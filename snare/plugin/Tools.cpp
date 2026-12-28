@@ -135,7 +135,17 @@ void Panel::dragOut() {
     const auto f = dir.getNonexistentChildFile(fileStem(), ".wav", false);
     if (dir.createDirectory().failed() || !writeWav(f))
         notice = "WAV ERROR";
-    else if (!DragAndDropContainer::performExternalDragDropOfFiles({f.getFullPathName()}, false, this))
-        notice = "DRAG FAILED";
+    else {
+        // The drag goes on after this call, the callback runs when it ends.
+        draggingOut = true;
+        if (!DragAndDropContainer::performExternalDragDropOfFiles(
+                {f.getFullPathName()}, false, this, [safe = Component::SafePointer<Panel>(this)] {
+                    if (safe)
+                        safe->draggingOut = false;
+                })) {
+            draggingOut = false;
+            notice = "DRAG FAILED";
+        }
+    }
     repaint();
 }
