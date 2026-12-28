@@ -5,7 +5,7 @@
 /// One hit at full velocity with the fixed seed and without the delay of the
 /// engine. Empty after an error or a stop.
 using Audio = std::array<std::vector<float>, 2>;
-Audio renderHit(const Values &v, int rate, const std::atomic<bool> &stop);
+Audio renderHit(Engine *engine, const Values &v, const std::atomic<bool> &stop);
 
 /// Everything that the graph shows about one hit.
 struct Picture {
@@ -38,9 +38,19 @@ struct Scope {
         int rate = 0;
         /// Fixed time axis in ms during a drag, 0 takes the length of the sound.
         float span = 0;
-        bool operator==(const Request &o) const { return v == o.v && rate == o.rate && span == o.span; }
+        Recording wav;
+        bool operator==(const Request &o) const {
+            return v == o.v && rate == o.rate && span == o.span && wav == o.wav;
+        }
     };
     using Result = std::shared_ptr<const Picture>;
+    /// The engine of the last picture. Preparing a WAV takes longer than a hit.
+    struct Cache {
+        Handle engine{nullptr, pm_free};
+        int rate = 0;
+        Recording wav;
+        Engine *get(const Request &r);
+    };
     /// An outdated picture may finish in this time, so that a drag stays alive.
     static constexpr juce::uint32 patience = 200;
     Result picture;
@@ -48,7 +58,7 @@ struct Scope {
         if (cancel)
             *cancel = true;
     }
-    static Result compute(const Request &r, const std::atomic<bool> &stop);
+    static Result compute(const Request &r, const std::atomic<bool> &stop, Cache &cache);
     void ask(const Request &r);
     /// True when a new picture has arrived.
     bool poll();
@@ -60,6 +70,8 @@ struct Scope {
     Request running;
     std::optional<Request> wanted;
     std::future<Result> pending;
+    /// Only the one running job uses it.
+    std::shared_ptr<Cache> cache = std::make_shared<Cache>();
     std::shared_ptr<std::atomic<bool>> cancel;
     juce::uint32 started = 0;
 };

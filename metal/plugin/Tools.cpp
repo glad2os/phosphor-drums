@@ -73,7 +73,13 @@ void Panel::useKit(int kit) {
 }
 bool Panel::writeWav(const File &file) {
     const std::atomic<bool> never{false};
-    const auto wave = renderHit(k.values(), k.rate, never);
+    Recording wav;
+    {
+        const ScopedLock l(k.patchLock);
+        wav = k.wav;
+    }
+    const auto engine = Metal::makePlayable(k.rate, wav);
+    const auto wave = renderHit(engine.get(), k.values(), never);
     if (wave[0].empty())
         return false;
     MemoryBlock data;
@@ -128,12 +134,40 @@ void Panel::fileDialog(bool save, bool audio) {
             safe->timerCallback();
         });
 }
+void Panel::loadWav(const File &file) {
+    if (k.setWav(file)) {
+        setOnce(param::model, modelWav);
+        notice = String();
+    } else
+        notice = "BAD WAV";
+    timerCallback();
+    repaint();
+}
+void Panel::chooseWav() {
+    picker = std::make_unique<FileChooser>(
+        "Load a WAV, up to 16 MiB", File::getSpecialLocation(File::userMusicDirectory), "*.wav");
+    picker->launchAsync(FileBrowserComponent::openMode | FileBrowserComponent::canSelectFiles,
+                        [safe = Component::SafePointer<Panel>(this)](const FileChooser &fc) {
+                            if (safe && fc.getResult() != File())
+                                safe->loadWav(fc.getResult());
+                        });
+}
 void Panel::dragOut() {
     const auto dir = home("Renders");
     const auto f = dir.getNonexistentChildFile(fileStem(), ".wav", false);
     if (dir.createDirectory().failed() || !writeWav(f))
         notice = "WAV ERROR";
-    else if (!DragAndDropContainer::performExternalDragDropOfFiles({f.getFullPathName()}, false, this))
-        notice = "DRAG FAILED";
+    else {
+        // The drag goes on after this call, the callback runs when it ends.
+        draggingOut = true;
+        if (!DragAndDropContainer::performExternalDragDropOfFiles(
+                {f.getFullPathName()}, false, this, [safe = Component::SafePointer<Panel>(this)] {
+                    if (safe)
+                        safe->draggingOut = false;
+                })) {
+            draggingOut = false;
+            notice = "DRAG FAILED";
+        }
+    }
     repaint();
 }

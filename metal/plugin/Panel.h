@@ -17,8 +17,11 @@ struct Panel final : juce::AudioProcessorEditor, private juce::Timer, juce::File
     int failures = 0;
     Mask lastLocks = 0;
     bool custom = false, invalid = false, draggingWav = false;
+    bool draggingOut = false; // an external drag of our own WAV is under way
+    bool hasWav = false;
+    bool silent = false;      // the last picture shows no sound
     float from = 0;
-    juce::String userName, notice;
+    juce::String userName, notice, wavName;
     std::unique_ptr<juce::FileChooser> picker;
 
     // Spectrogram and wave of a hit, computed in the background.
@@ -29,6 +32,8 @@ struct Panel final : juce::AudioProcessorEditor, private juce::Timer, juce::File
     ~Panel() override;
     void timerCallback() override;
     void refreshScope();
+    /// Why a hit makes no sound.
+    juce::String problem() const;
     void drawSpectrogram();
 
     // Drawing.
@@ -59,6 +64,7 @@ struct Panel final : juce::AudioProcessorEditor, private juce::Timer, juce::File
     void drawGraph(juce::Graphics &g);
     void drawSpectro(juce::Graphics &g);
     void drawWave(juce::Graphics &g);
+    void drawWavBox(juce::Graphics &g);
     void drawPedal(juce::Graphics &g);
     bool startGrip(int x, int y);
     void moveGrip(int x, int y);
@@ -69,6 +75,11 @@ struct Panel final : juce::AudioProcessorEditor, private juce::Timer, juce::File
     static juce::Rectangle<int> modelButton(int i);
     static juce::Rectangle<int> kitButton(int i);
     void useKit(int kit);
+    /// File of the WAV model on the WAVE tab, with a cross to remove it.
+    inline static const juce::Rectangle<int> wavBox{left, 68, 190, 15};
+    static juce::Rectangle<int> wavCross() { return wavBox.withTrimmedLeft(175); }
+    void chooseWav();
+    void loadWav(const juce::File &file);
     int gx(int x) const;
     int gy(int y) const;
     int knob(int x, int y) const;

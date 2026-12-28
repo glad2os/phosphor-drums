@@ -1,5 +1,5 @@
-// Editor and preset tests without a host: Inspect [--screenshots]
-#include "Panel.h"
+// Editor and preset tests without a host: Inspect [--screenshots | --bank NEW_DIR]
+#include "Bank.h"
 #include <iostream>
 #include <numeric>
 using namespace juce;
@@ -117,7 +117,7 @@ static bool testMidi() {
     pedal->setValueNotifyingHost(0);
     run({}, 4800);
     REQUIRE(run({}, 512).getRMSLevel(0, 0, 512) < ringing / 30);
-    // The WAV model does not exist yet: a hit fails and nothing crashes.
+    // The WAV model without a file: a hit fails and nothing crashes.
     p.state.getParameter("model")->setValueNotifyingHost(1);
     run({{0, note(60)}}, 512);
     REQUIRE(p.failures == 1);
@@ -126,6 +126,7 @@ static bool testMidi() {
 }
 static bool testScope() {
     const std::atomic<bool> never{false}, always{true};
+    Scope::Cache cache;
     Metal p;
     auto crash = p.values();
     for (const auto &c : kits)
@@ -135,13 +136,16 @@ static bool testScope() {
     crash[param::size] = 1;
     crash[param::quality] = 2;
     const auto start = Time::getMillisecondCounterHiRes();
-    const auto longest = Scope::compute({crash, 96000, 0}, never);
+    const auto longest = Scope::compute({crash, 96000, 0, {}}, never, cache);
     std::cout << "Longest crash at 96 kHz: " << roundToInt(longest->length) << " ms of sound in "
               << roundToInt(Time::getMillisecondCounterHiRes() - start) << " ms\n";
     REQUIRE(longest && !longest->failed && longest->length > 5000 && longest->length <= 12000);
-    REQUIRE(!Scope::compute({crash, 48000, 0}, always));
+    REQUIRE(!Scope::compute({crash, 48000, 0, {}}, always, cache));
     // The bloom opens the top later than the hit.
-    const auto now = Scope::compute({crash, 48000, 0}, never);
+    const auto now = Scope::compute({crash, 48000, 0, {}}, never, cache);
+    // A used engine draws the same picture as a new one.
+    Scope::Cache fresh;
+    REQUIRE(now->level == Scope::compute({crash, 48000, 0, {}}, never, fresh)->level);
     auto top = [&](float ms) {
         const auto &column = now->level[(size_t)Picture::columnAt(ms, now->span)];
         return std::accumulate(column.begin() + 64, column.end(), 0.f);
@@ -157,7 +161,7 @@ static bool testScope() {
     Scope scope;
     for (int i = 0; i < 40; i++) {
         crash[param::decay] = 8000.f - 150.f * (float)i;
-        scope.ask({crash, 48000, 0});
+        scope.ask({crash, 48000, 0, {}});
         scope.poll();
         Thread::sleep(5);
     }
@@ -167,8 +171,118 @@ static bool testScope() {
         Thread::sleep(2);
     }
     REQUIRE(!scope.busy() && scope.picture);
-    REQUIRE(scope.picture->length == Scope::compute({crash, 48000, 0}, never)->length);
+    REQUIRE(scope.picture->length == Scope::compute({crash, 48000, 0, {}}, never, cache)->length);
     std::cout << "Spectrogram and its worker OK\n";
+    return true;
+}
+/// The file of the WAV model in the editor, projects and presets.
+template <class Settle, class Picture>
+static bool testWav(Metal &p, Panel &ui, const File &root, Settle settle, Picture picture) {
+    // Two different recordings made by the plug-in itself.
+    const auto x = root.getChildFile("Ride.wav"), y = root.getChildFile("Hat.wav");
+    const auto plain = root.getChildFile("B/Example.pmetal"), preset = root.getChildFile("With WAV.pmetal");
+    p.setCurrentProgram(0);
+    REQUIRE(ui.writeWav(y));
+    ui.useKit(1);
+    REQUIRE(ui.writeWav(x));
+    auto sound = [&](Metal &m) {
+        const std::atomic<bool> never{false};
+        return renderHit(Metal::makePlayable(m.rate, m.wav).get(), m.values(), never);
+    };
+    auto drop = [&](const File &f) {
+        ui.filesDropped({f.getFullPathName()}, 0, 0);
+        settle();
+    };
+    auto isModel = [&](int m) { return p.values()[param::model] == (float)m; };
+    p.setCurrentProgram(0);
+    ui.view = Panel::waveView;
+    ui.setActual(param::pedal, 1);
+    ui.setActual(param::decay, 3000);
+    REQUIRE(!p.wav && isModel(model808) && ui.isInterestedInFileDrag({x.getFullPathName()}));
+    drop(x);
+    REQUIRE(p.wav && p.wav->getSize() == (size_t)x.getSize() && isModel(modelWav));
+    REQUIRE(ui.notice.isEmpty() && !ui.scope.picture->failed && ui.wavName == "Ride");
+    const auto ride = sound(p);
+    REQUIRE(!ride[0].empty() && picture("target/MetalWav.png"));
+    drop(y);
+    REQUIRE(!sound(p)[0].empty() && sound(p) != ride);
+    drop(x);
+    REQUIRE(sound(p) == ride);
+
+    // The running plug-in plays the file, and the pedal closes it.
+    auto tail = [&](int cc4) {
+        AudioBuffer<float> b(2, 14400);
+        MidiBuffer m;
+        p.reset();
+        m.addEvent(MidiMessage::noteOn(1, 46, 1.f), 0);
+        m.addEvent(MidiMessage::controllerEvent(1, 4, cc4), 4800);
+        p.processBlock(b, m);
+        return b.getRMSLevel(0, 12000, 2400);
+    };
+    REQUIRE(tail(0) > 1e-3f && tail(127) < tail(0) / 30);
+
+    // Bad files change nothing.
+    const auto bad = root.getChildFile("Bad.wav"), big = root.getChildFile("Big.wav");
+    REQUIRE(bad.replaceWithText("not a wav"));
+    {
+        FileOutputStream out(big);
+        REQUIRE(out.setPosition(0) && out.writeRepeatedByte(0, (size_t)Metal::maxWav + 1));
+    }
+    for (auto &f : {bad, big, root.getChildFile("missing.wav")}) {
+        drop(f);
+        REQUIRE(ui.notice == "BAD WAV" && sound(p) == ride);
+    }
+    // Projects and presets carry the file.
+    MemoryBlock bytes;
+    p.getStateInformation(bytes);
+    Metal other;
+    other.prepareToPlay(48000, 512);
+    other.setStateInformation(bytes.getData(), (int)bytes.getSize());
+    REQUIRE(sound(other) == ride && other.wavName == "Ride");
+    REQUIRE(p.savePatch(preset));
+    // Factory sounds keep the file, a preset brings its own.
+    p.setCurrentProgram(0);
+    REQUIRE(p.wav);
+    REQUIRE(ui.loadPreset(plain) && ui.notice == "WAV REPLACED" && !p.wav);
+    REQUIRE(ui.loadPreset(preset) && ui.notice.isEmpty() && sound(p) == ride);
+    // A file that does not play leaves the other settings alone, and the other
+    // models go on.
+    auto t = p.snapshot();
+    t.setProperty("wav", MemoryBlock("RIFF", 4), nullptr);
+    t.getChildWithProperty("id", "tune").setProperty("value", 5.f, nullptr);
+    REQUIRE(p.restore(t) && std::abs(p.values()[param::tune] - 5) < .01f && p.engine);
+    settle();
+    REQUIRE(ui.notice == "BAD WAV" && ui.scope.picture->failed);
+    p.setCurrentProgram(0);
+    settle();
+    REQUIRE(ui.notice.isEmpty() && !sound(p)[0].empty());
+    // A file of one sample.
+    const auto tiny = root.getChildFile("Tiny.wav");
+    {
+        WavAudioFormat format;
+        auto *stream = new FileOutputStream(tiny);
+        std::unique_ptr<AudioFormatWriter> writer(format.createWriterFor(stream, 48000, 1, 16, {}, 0));
+        const float sample = .5f, *channels[] = {&sample, nullptr};
+        REQUIRE(writer && writer->writeFromFloatArrays(channels, 1, 1));
+    }
+    drop(tiny);
+    REQUIRE(ui.notice == "BAD WAV" && isModel(model808));
+    // A WAV dragged out of this window does not come back.
+    REQUIRE(ui.loadPreset(preset));
+    ui.draggingOut = true;
+    REQUIRE(!ui.isInterestedInFileDrag({y.getFullPathName()}));
+    drop(y);
+    REQUIRE(sound(p) == ride);
+    ui.draggingOut = false;
+    // The cross removes the file.
+    ui.view = Panel::waveView;
+    const auto at = Panel::wavCross().getCentre().toFloat() * ((float)ui.getWidth() / Panel::W);
+    ui.mouseDown(MouseEvent(Desktop::getInstance().getMainMouseSource(), at,
+                            ModifierKeys(ModifierKeys::leftButtonModifier), 1, 0, 0, 0, 0, &ui, &ui, Time(), at,
+                            Time(), 1, false));
+    settle();
+    REQUIRE(!p.wav && ui.notice.startsWith("NO WAV"));
+    std::cout << "WAV model OK\n";
     return true;
 }
 static bool testPanel(bool screenshots) {
@@ -295,17 +409,17 @@ static bool testPanel(bool screenshots) {
     key(KeyPress::returnKey);
     REQUIRE(ui.editing == -1 && std::abs(value(param::pedal) - .4f) < .001f);
 
-    // Model buttons. WAV is reserved.
+    // Model buttons. WAV without a file only says so, here from the host.
     for (int m = modelPlate; m >= 0; m--) {
         click(Panel::modelButton(m).getCentre());
         REQUIRE(value(param::model) == (float)m);
     }
-    click(Panel::modelButton(modelWav).getCentre());
-    REQUIRE(value(param::model) == model808 && ui.notice == "NO WAV YET");
-    p.state.getParameter("model")->setValueNotifyingHost(1); // from the host
-    ui.notice = String();
+    p.state.getParameter("model")->setValueNotifyingHost(1);
     settle();
-    REQUIRE(ui.notice == "NO WAV YET" && ui.scope.picture->failed);
+    REQUIRE(ui.notice.startsWith("NO WAV") && ui.scope.picture->failed);
+    p.state.getParameter("model")->setValueNotifyingHost(0);
+    settle();
+    REQUIRE(ui.notice.isEmpty());
     p.setCurrentProgram(0);
     settle();
 
@@ -428,13 +542,14 @@ static bool testPanel(bool screenshots) {
         p.reset();
         AudioBuffer<float> rest(2, 512);
         p.processBlock(rest, none);
-        p.reset(); // the oscillators also run in silence
         note.addEvent(MidiMessage::noteOn(1, 60, 1.f), 0);
         p.processBlock(midi, note);
         for (int c = 0; c < 2; c++)
             REQUIRE(!memcmp(file.getReadPointer(c), midi.getReadPointer(c, delay), (size_t)n * sizeof(float)));
     }
+    REQUIRE(testWav(p, ui, root, settle, picture));
     // Mono hosts get the average of both channels.
+    p.setCurrentProgram(0);
     auto hit = [&](int channels) {
         AudioBuffer<float> rest(channels, 512), b(channels, 2048);
         MidiBuffer none, note;
@@ -452,6 +567,11 @@ static bool testPanel(bool screenshots) {
 }
 int main(int argc, char **argv) {
     ScopedJuceInitialiser_GUI gui;
+    if (argc == 3 && String(argv[1]) == "--bank")
+        return makeBank(work(argv[2])) ? 0 : 2;
     const bool screenshots = argc == 2 && String(argv[1]) == "--screenshots";
-    return testStorage() && testMidi() && testScope() && testPanel(screenshots) ? 0 : 1;
+    return testStorage() && testMidi() && testScope() && testPanel(screenshots) &&
+                   testBank(work("metal/presets/Vol1"))
+               ? 0
+               : 1;
 }

@@ -142,14 +142,25 @@ void Panel::drawWave(Graphics &g) {
     for (int x = left; x <= right; x += 40)
         for (int y = base - tall + 4; y < base; y += 8)
             g.fillRect(x, y, 1, 1);
-    if (!scope.picture)
-        return;
-    for (int x = 0; x < Picture::columns; x++) {
+    for (int x = 0; scope.picture && x < Picture::columns; x++) {
         const auto range = scope.picture->wave[(size_t)x];
         const int top = middle - roundToInt(range.getEnd() * (tall / 2)),
                   bottom = middle - roundToInt(range.getStart() * (tall / 2));
         g.fillRect(left + x, top, 1, bottom - top + 1);
     }
+    drawWavBox(g);
+}
+void Panel::drawWavBox(Graphics &g) {
+    const auto r = wavBox, c = wavCross();
+    const bool loaded = hasWav;
+    g.setColour(paper);
+    g.fillRect(r);
+    g.setColour(ink);
+    g.drawRect(r);
+    label(g, r.getX() + 5, r.getY() + 2,
+          "WAV: " + (loaded ? wavName.substring(0, 22).toUpperCase() : String("LOAD A FILE")));
+    if (loaded)
+        label(g, c.getX() + 5, c.getY() + 2, "X");
 }
 void Panel::drawPedal(Graphics &g) {
     const auto r = pedalStrip;

@@ -18,7 +18,7 @@ void Panel::timerCallback() {
     bool dirty = false;
     if (failures != k.failures) {
         failures = k.failures;
-        notice = "HIT FAILED";
+        notice = problem();
         dirty = true;
     }
     if (library.poll()) {
@@ -46,6 +46,9 @@ void Panel::timerCallback() {
     if (rev != k.revision) {
         rev = k.revision;
         rate = k.rate;
+        const ScopedLock l(k.patchLock);
+        hasWav = k.wav != nullptr;
+        wavName = k.wavName;
         sound = true;
     }
     auto next = k.values();
@@ -57,9 +60,10 @@ void Panel::timerCallback() {
     if (scope.poll()) {
         span = scope.picture->span;
         if (scope.picture->failed)
-            notice = roundToInt(v[param::model]) == modelWav ? "NO WAV YET" : "HIT FAILED";
-        else if (notice == "NO WAV YET" || notice == "HIT FAILED")
+            notice = problem();
+        else if (silent)
             notice = String();
+        silent = scope.picture->failed;
         drawSpectrogram();
         dirty = true;
     }
@@ -72,7 +76,20 @@ void Panel::timerCallback() {
     if (dirty)
         repaint();
 }
-void Panel::refreshScope() { scope.ask({v, rate, grip == noGrip ? 0 : span}); }
+void Panel::refreshScope() {
+    Recording wav;
+    if (roundToInt(v[param::model]) == modelWav) {
+        const ScopedLock l(k.patchLock);
+        wav = k.wav;
+    }
+    scope.ask({v, rate, grip == noGrip ? 0 : span, wav});
+}
+String Panel::problem() const {
+    if (roundToInt(k.values()[param::model]) != modelWav)
+        return "HIT FAILED";
+    const ScopedLock l(k.patchLock);
+    return k.wav ? "BAD WAV" : "NO WAV: CLICK THE WAV BUTTON";
+}
 
 void Panel::label(Graphics &g, int x, int y, String str, int size, bool invert) {
     g.setColour(invert ? paper : ink);
@@ -277,13 +294,21 @@ void Panel::mouseDown(const MouseEvent &e) {
             if (second) {
                 k.locks.fetch_xor(bit(param::model));
                 k.changed();
-            } else if (i == modelWav)
-                notice = "NO WAV YET";
+            } else if (i == modelWav && !hasWav)
+                chooseWav();
             else
                 setOnce(param::model, (float)i);
             timerCallback();
             return;
         }
+    if (view == waveView && wavBox.contains(x, y)) {
+        if (hasWav && wavCross().contains(x, y))
+            k.setWav(File());
+        else
+            chooseWav();
+        timerCallback();
+        return;
+    }
     for (int i = 0; i < kitCount; i++)
         if (kitButton(i).contains(x, y)) {
             useKit(i);

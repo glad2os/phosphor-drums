@@ -5,7 +5,7 @@
 struct Hit;
 extern "C" {
 struct Engine;
-Engine *pm_new(uint32_t rate, const void *wav, size_t bytes); /* no WAV: NULL, 0 */
+Engine *pm_new(uint32_t rate, const void *wav, size_t bytes); // no WAV: null, 0
 void pm_free(Engine *);
 void pm_reset(Engine *);
 void pm_transfer(Engine *next, const Engine *old);
@@ -15,7 +15,11 @@ void pm_render(Engine *, float *left, float *right, size_t frames);
 uint32_t pm_latency(const Engine *, const Hit *);
 }
 using Handle = std::unique_ptr<Engine, decltype(&pm_free)>;
-inline Handle makeEngine(int rate) { return Handle(pm_new((uint32_t)rate, nullptr, 0), pm_free); }
+/// Contents of the file for the WAV model. Threads share it and never change it.
+using Recording = std::shared_ptr<const juce::MemoryBlock>;
+inline Handle makeEngine(int rate, const Recording &wav) {
+    return Handle(pm_new((uint32_t)rate, wav ? wav->getData() : nullptr, wav ? wav->getSize() : 0), pm_free);
+}
 enum Articulation : uint32_t { knobHit, closedHit, openHit, pedalHit, bellHit };
 /// General MIDI numbers. Every other note takes its openness from the pedal control.
 inline uint32_t articulationOf(int note) {
@@ -79,7 +83,33 @@ inline constexpr Patch presets[] = {
 #define PM_PARAM(field, name, unit, min, max, step, start) start,
 #include "Parameters.def"
 #undef PM_PARAM
-     }}};
+     }},
+    // Same order as Parameters.def, a line per page. The model comes last.
+    {"CELLAR",
+     {.15, -2, .7, .7, .1, .1, .5, 0,
+      0, 620, .25, 0, 30, .6, .6, .2,
+      9, 0, 4200, 20000, 0, .35, 1, -13,
+      0, 1370, 0, 60, 0, 1}},
+    {"PLATTER",
+     {.6, 1, .6, .8, .04, .2, 1.2, .15,
+      1, 3600, .45, .3, 35, .7, .6, .2,
+      3, 0, 600, 20000, .08, .45, 1, -8.5,
+      0, 1370, 0, 60, 0, 2}},
+    {"SURGE",
+     {.85, 0, 1, 1, .12, .1, .5, 0,
+      1, 5200, .35, .9, 60, .7, .6, .2,
+      4, 0, 280, 20000, .1, .6, 1, -11,
+      0, 1370, 0, 60, 0, 2}},
+    {"FILAMENT",
+     {.05, 3, 1, 1, .08, .3, .4, 0,
+      0, 700, .3, 0, 30, .7, .6, .2,
+      5, 0, 3600, 20000, 0, .3, 1, -8,
+      .7, 1370, 0, 50, 0, 0}},
+    {"SPLINTER",
+     {.5, 3, .35, 1, .1, .2, .5, 0,
+      1, 1500, .2, .7, 14, .7, .6, .2,
+      11, 0, 700, 20000, 0, .5, 1, -10,
+      0, 1370, 0, 60, 0, 2}}};
 inline constexpr int factoryCount = (int)std::size(presets);
 
 inline constexpr const char *modelNames[] = {"808", "CROSS", "PLATE", "WAV"};
@@ -141,6 +171,7 @@ struct Metal final : juce::AudioProcessor {
         return l;
     }
     static constexpr const char *stateType = "PhosphorMetal";
+    static constexpr juce::int64 maxWav = 16 * 1024 * 1024;
     static constexpr int formatVersion = 1;
     /// Closed to Randomize at first, so that a hat does not turn into a crash.
     static constexpr Mask defaultLocks = bit(param::output) | bit(param::quality) | bit(param::model) |
@@ -155,9 +186,11 @@ struct Metal final : juce::AudioProcessor {
     std::atomic<bool> preview{false}, custom{false};
     std::atomic<Mask> locks{defaultLocks};
     std::atomic<int> zoom{100};
-    // Guards the engine swap and the preset name, file and reference below.
+    // Guards the engine swap, the recording and the preset name, file and reference below.
     juce::CriticalSection patchLock;
     Handle engine{nullptr, pm_free};
+    Recording wav;
+    juce::String wavName;
     /// Foot controller, 0..127. Only the audio thread uses it.
     float foot = 0;
     juce::String patchName;
@@ -178,12 +211,20 @@ struct Metal final : juce::AudioProcessor {
     void prepareToPlay(double sr, int) override {
         const juce::ScopedLock l(patchLock);
         const int requested = juce::jlimit(32000, 384000, juce::roundToInt(sr));
-        auto next = makeEngine(requested);
+        // A short WAV may fit one rate and not another. Keep it for the next change.
+        auto next = makePlayable(requested, wav);
         const auto settings = makeHit(values());
         if (next)
             setLatencySamples((int)pm_latency(next.get(), &settings));
         install(std::move(next), requested);
     }
+    /// An unfit WAV silences only the WAV model.
+    static Handle makePlayable(int sr, const Recording &file) {
+        auto next = makeEngine(sr, file);
+        return next || !file ? std::move(next) : makeEngine(sr, {});
+    }
+    /// Load a WAV; an empty File removes it. On an error nothing changes.
+    bool setWav(const juce::File &file);
     /// Swap the engine. The old one is freed outside the audio lock.
     void install(Handle next, int sr) {
         {
@@ -282,10 +323,11 @@ struct Metal final : juce::AudioProcessor {
     }
 
     void changed();
-    bool restore(const juce::ValueTree &t);
+    /// `replaced` reports that a loaded WAV was changed or removed.
+    bool restore(const juce::ValueTree &t, bool *replaced = nullptr);
     juce::ValueTree snapshot();
     bool savePatch(const juce::File &file);
-    bool openPatch(const juce::File &file);
+    bool openPatch(const juce::File &file, bool *replaced = nullptr);
     void getStateInformation(juce::MemoryBlock &dest) override;
     void setStateInformation(const void *ptr, int bytes) override;
 

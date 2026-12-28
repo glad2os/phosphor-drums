@@ -2,12 +2,25 @@
 #include <complex>
 using namespace juce;
 
-Audio renderHit(const Values &v, int rate, const std::atomic<bool> &stop) {
-    auto engine = makeEngine(rate);
+Engine *Scope::Cache::get(const Request &r) {
+    if (engine && rate == r.rate && wav == r.wav) {
+        // Fade out a cancelled hit, then start like a new engine.
+        std::array<float, 1024> l, right;
+        pm_reset(engine.get());
+        pm_render(engine.get(), l.data(), right.data(), l.size());
+        pm_reset(engine.get());
+        return engine.get();
+    }
+    engine = makeEngine(r.rate, r.wav);
+    rate = r.rate;
+    wav = r.wav;
+    return engine.get();
+}
+Audio renderHit(Engine *engine, const Values &v, const std::atomic<bool> &stop) {
     if (!engine)
         return {};
     const auto settings = makeHit(v);
-    const size_t length = pm_hit(engine.get(), &settings, 1, knobHit);
+    const size_t length = pm_hit(engine, &settings, 1, knobHit);
     Audio out;
     for (auto &channel : out)
         channel.resize(length);
@@ -15,10 +28,10 @@ Audio renderHit(const Values &v, int rate, const std::atomic<bool> &stop) {
         if (stop)
             return {};
         const auto n = jmin(length - at, size_t(4096));
-        pm_render(engine.get(), out[0].data() + at, out[1].data() + at, n);
+        pm_render(engine, out[0].data() + at, out[1].data() + at, n);
         at += n;
     }
-    const auto delay = jmin(length, (size_t)pm_latency(engine.get(), &settings));
+    const auto delay = jmin(length, (size_t)pm_latency(engine, &settings));
     for (auto &channel : out)
         channel.erase(channel.begin(), channel.begin() + (ptrdiff_t)delay);
     return out;
@@ -68,9 +81,9 @@ struct Fourier {
     float power(size_t bin) const { return std::norm(a[bin]) + std::norm(a[(n - bin) % n]); }
 };
 
-Scope::Result Scope::compute(const Request &r, const std::atomic<bool> &stop) {
+Scope::Result Scope::compute(const Request &r, const std::atomic<bool> &stop, Cache &cache) {
     auto out = std::make_shared<Picture>();
-    const auto audio = renderHit(r.v, r.rate, stop);
+    const auto audio = renderHit(cache.get(r), r.v, stop);
     if (stop)
         return {};
     const auto size = audio[0].size();
@@ -125,7 +138,7 @@ void Scope::start(const Request &r) {
     cancel = std::make_shared<std::atomic<bool>>(false);
     running = r;
     started = Time::getMillisecondCounter();
-    auto job = std::make_shared<std::packaged_task<Result()>>([r, stop = cancel] { return compute(r, *stop); });
+    auto job = std::make_shared<std::packaged_task<Result()>>([r, stop = cancel, cache = cache] { return compute(r, *stop, *cache); });
     pending = job->get_future();
     workers.addJob([job] { (*job)(); });
 }

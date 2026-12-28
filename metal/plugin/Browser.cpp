@@ -32,8 +32,9 @@ int Panel::selectedIndex(const Library::List &files) const {
     return match >= 0 && k.patchFile == File() ? match : -1;
 }
 bool Panel::loadPreset(const File &file) {
-    const bool ok = k.openPatch(file);
-    notice = ok ? "" : "BAD PRESET";
+    bool replaced = false;
+    const bool ok = k.openPatch(file, &replaced);
+    notice = !ok ? "BAD PRESET" : replaced ? "WAV REPLACED" : "";
     return ok;
 }
 bool Panel::selectPatch(int index, const Library::List &files) {
@@ -120,7 +121,9 @@ void Panel::showPresets() {
                        });
 }
 bool Panel::isInterestedInFileDrag(const StringArray &a) {
-    return a.size() == 1 && (File(a[0]).isDirectory() || a[0].endsWithIgnoreCase(".pmetal"));
+    return !draggingOut && a.size() == 1 &&
+           (File(a[0]).isDirectory() || a[0].endsWithIgnoreCase(".pmetal") ||
+            a[0].endsWithIgnoreCase(".wav"));
 }
 void Panel::filesDropped(const StringArray &a, int, int) {
     if (!isInterestedInFileDrag(a))
@@ -128,6 +131,8 @@ void Panel::filesDropped(const StringArray &a, int, int) {
     const File f(a[0]);
     if (f.isDirectory())
         useFolder(f);
+    else if (f.hasFileExtension("wav"))
+        loadWav(f);
     else
         loadPreset(f);
     timerCallback();
