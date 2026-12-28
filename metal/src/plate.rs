@@ -29,13 +29,18 @@ impl Group {
     }
 }
 
-/// Settings of one hit.
-pub struct Strike {
+/// Shape of the plate. It may change under a ringing sound.
+pub struct Form {
     pub size: f32,
     pub density: f32,
     pub clang: f32,
     /// Frequency factor of all modes.
     pub pitch: f32,
+    /// Decay in seconds of modes that are not in use.
+    pub closed: f32,
+}
+/// Settings of one hit.
+pub struct Strike {
     pub gain: f32,
     /// Loss of high modes in a quiet hit, as a power of frequency.
     pub dark: f32,
@@ -52,6 +57,9 @@ pub struct Plate {
     offset: [f32; MODES],
     level: [f32; MODES],
     low: [bool; MODES],
+    /// Frequency before tuning and share in a hit, 0 for a silent mode.
+    hz: [f32; MODES],
+    on: [f32; MODES],
 }
 impl Plate {
     pub fn new() -> Self {
@@ -72,6 +80,8 @@ impl Plate {
                 sign * phosphor_core::db(4. * rng.next())
             }),
             low: [false; MODES],
+            hz: [0.; MODES],
+            on: [0.; MODES],
         }
     }
     pub fn clear(&mut self) {
@@ -81,61 +91,61 @@ impl Plate {
         }
         self.used = 0;
     }
-    /// Retune the ringing modes and add the energy of a hit to them.
-    /// `t60` gives the decay in seconds at a frequency, `closed` that of unused modes.
-    pub fn hit(
-        &mut self,
-        h: &Strike,
-        rate: f32,
-        closed: f32,
-        rng: &mut Rng,
-        t60: impl Fn(f32) -> f32,
-    ) {
-        let count = 24. + 126. * h.density * (0.6 + 0.4 * h.size);
-        let floor = 420. * (110f32 / 420.).powf(h.size);
-        let mut weight = [0f32; MODES];
+    /// Retune the modes without touching their sound. `t60` gives the decay in
+    /// seconds at a frequency: with the pedal, and with an open pedal.
+    pub fn tune(&mut self, f: &Form, rate: f32, t60: impl Fn(f32) -> [f32; 2]) {
+        let count = 24. + 126. * f.density * (0.6 + 0.4 * f.size);
+        let floor = 420. * (110f32 / 420.).powf(f.size);
         let mut high = 0f32;
         for i in 0..MODES {
             let (g, j) = (&mut self.groups[i / LANES], i % LANES);
-            let u = (i as f32 + 0.5 + 0.4 * h.clang * self.offset[i]) / count;
+            let u = (i as f32 + 0.5 + 0.4 * f.clang * self.offset[i]) / count;
             let hz = floor * (16000. / floor).powf(u.powf(0.7));
             // The last mode fades in with the count.
             let on = (count - i as f32).clamp(0., 1.);
-            let audible = on > 0. && hz * h.pitch < EDGE * rate;
-            let time = if audible { t60(hz) } else { closed };
+            let audible = on > 0. && hz * f.pitch < EDGE * rate;
+            let [time, open] = if audible { t60(hz) } else { [f.closed; 2] };
             let r = (-6.9078 / (time * rate)).exp();
-            let (s, c) = (TAU * (hz * h.pitch / rate).min(EDGE)).sin_cos();
+            let (s, c) = (TAU * (hz * f.pitch / rate).min(EDGE)).sin_cos();
             (g.c[j], g.s[j]) = (r * c, r * s);
             g.feed[j] = 0.;
             self.low[i] = audible && hz < LOW;
-            let scatter = phosphor_core::db(h.scatter * rng.next());
-            if !audible {
-                continue;
-            }
-            if !self.low[i] {
-                // Equal noise loudness at any decay.
+            self.hz[i] = hz;
+            self.on[i] = if audible { on } else { 0. };
+            if audible && !self.low[i] {
+                // Equal noise loudness at any decay. A closing pedal only damps:
+                // it must not raise the input.
+                let r = (-6.9078 / (open * rate)).exp();
                 g.feed[j] = on * (1. - r * r).sqrt();
                 high += on;
             }
+        }
+        for feed in self.groups.iter_mut().flat_map(|g| &mut g.feed) {
+            *feed /= high.max(1.).sqrt();
+        }
+        // Modes dropped by a lower count ring out.
+        self.used = self.used.max((count.ceil() as usize).div_ceil(LANES));
+    }
+    /// Add the energy of a hit to the ringing modes.
+    pub fn strike(&mut self, h: &Strike, rng: &mut Rng) {
+        let weight: [f32; MODES] = std::array::from_fn(|i| {
+            let scatter = phosphor_core::db(h.scatter * rng.next());
+            let hz = self.hz[i];
             let shape = if h.foot {
                 // The two plates touch at the edge.
                 (hz / 4000.).powi(2).min(1.)
             } else {
                 (hz / 600.).min(1.) * (hz / 1000.).max(1.).powf(-0.7 - h.dark)
             };
-            weight[i] = on * shape * self.level[i] * scatter;
-        }
+            self.on[i] * shape * self.level[i] * scatter
+        });
         let ringing = self.energy().1;
         let sum: f32 = weight.iter().map(|w| w * w).sum();
         // A roll piles up less and less energy.
         let gain = h.gain / (sum * (1. + 0.5 * ringing)).max(1e-12).sqrt();
         for (i, w) in weight.iter().enumerate() {
-            let (g, j) = (&mut self.groups[i / LANES], i % LANES);
-            g.re[j] += w * gain;
-            g.feed[j] /= high.max(1.).sqrt();
+            self.groups[i / LANES].re[i % LANES] += w * gain;
         }
-        // Modes dropped by a lower count ring out.
-        self.used = self.used.max((count.ceil() as usize).div_ceil(LANES));
     }
     /// Energy of the low modes and of all modes.
     pub fn energy(&self) -> (f32, f32) {
@@ -193,12 +203,16 @@ pub struct Dome {
 impl Dome {
     const HZ: [f32; 4] = [587., 1181., 1762., 2390.];
     const LEVEL: [f32; 4] = [0.45, 0.6, 0.5, 0.4];
-    pub fn hit(&mut self, gain: f32, pitch: f32, rate: f32, t60: impl Fn(f32) -> f32) {
+    pub fn tune(&mut self, pitch: f32, rate: f32, t60: impl Fn(f32) -> f32) {
         for i in 0..4 {
             let hz = Self::HZ[i] * pitch;
             let r = (-6.9078 / (t60(Self::HZ[i]) * rate)).exp();
             let (s, c) = (TAU * (hz / rate).min(EDGE)).sin_cos();
             (self.c[i], self.s[i]) = (r * c, r * s);
+        }
+    }
+    pub fn strike(&mut self, gain: f32) {
+        for i in 0..4 {
             let ringing = self.re[i] * self.re[i] + self.im[i] * self.im[i];
             self.re[i] += gain * Self::LEVEL[i] / (1. + ringing).sqrt();
         }

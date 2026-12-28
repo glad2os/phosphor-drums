@@ -14,10 +14,11 @@ const SEED: u64 = 1;
 const BPM: f64 = 122.;
 const HELP: &str = "metal synth [OPTIONS] [-o metal.wav]
 metal audition hats|cymbals [-o DIRECTORY] [--rate 48000]
+metal bench
 Output is stereo 32-bit float WAV. Existing files are protected.
 Options:
   --kit hat|ride|crash (starting point, later options change it)
-  --model 808|plate (ring and wav are not available yet)
+  --model 808|ring|plate (wav is not available yet)
   --velocity 0..1 (default 1) --seed INTEGER (default 1)
   --rate 32000..384000 (default 48000)";
 
@@ -286,6 +287,67 @@ fn audition(cymbal: bool, dir: &Path, rate: u32) -> Result<()> {
     Ok(())
 }
 
+/// Time the engine on one core. A share of 100 % is the edge of real time.
+fn bench() -> Result<()> {
+    let kit = |kit, changes: &[(&str, f32)]| preset(kit, changes);
+    let full: &[(&str, f32)] = &[
+        ("size", 1.),
+        ("density", 1.),
+        ("bloom", 1.),
+        ("decay", 8000.),
+        ("quality", 2.),
+    ];
+    let mut effects = full.to_vec();
+    effects.extend([("room", 1.), ("crush", 0.5), ("highcut", 9000.)]);
+    let mut ring = kit(
+        Kit::Hat,
+        &[("pedal", 1.), ("decay", 8000.), ("quality", 2.)],
+    );
+    let hat = ring;
+    ring.model = Model::Ring;
+    let cases = [
+        ("PLATE, 150 modes, quality 2", kit(Kit::Crash, full), false),
+        (
+            "the same with crush, high cut and room",
+            kit(Kit::Crash, &effects),
+            false,
+        ),
+        (
+            "the same while every control moves",
+            kit(Kit::Crash, &effects),
+            true,
+        ),
+        ("808, quality 2", hat, false),
+        ("RING, quality 2", ring, false),
+    ];
+    println!("Stereo, {RATE} Hz, blocks of 128 samples, median of 7 runs");
+    for (about, p, moving) in cases {
+        let mut times = Vec::new();
+        for _ in 0..7 {
+            let mut voice = Voice::new(RATE, SEED)?;
+            voice.hit(&p, 1., Articulation::Open)?;
+            let (mut l, mut r) = ([0.; 128], [0.; 128]);
+            let blocks = RATE as usize * 4 / 128;
+            let start = std::time::Instant::now();
+            for i in 0..blocks {
+                if moving {
+                    let mut p = p;
+                    p.size = (i % 50) as f32 / 50.;
+                    p.lowcut = 100. + 100. * (i % 30) as f32;
+                    voice.control(&p, 0.)?;
+                }
+                voice.render(&mut l, &mut r);
+                std::hint::black_box((&l, &r));
+            }
+            let audio = (blocks * 128) as f64 / RATE as f64;
+            times.push(100. * start.elapsed().as_secs_f64() / audio);
+        }
+        times.sort_by(f64::total_cmp);
+        println!("{:5.2} % of one core  {about}", times[3]);
+    }
+    Ok(())
+}
+
 fn run() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let cmd = args.next().unwrap_or_default();
@@ -295,6 +357,7 @@ fn run() -> Result<()> {
     }
     let mut cymbal = false;
     let synth = match cmd.as_str() {
+        "bench" => return bench(),
         "synth" => true,
         "audition" => match args.next().as_deref() {
             Some("hats") => false,

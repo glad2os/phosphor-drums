@@ -1,9 +1,7 @@
 use metal::{Articulation, Kit, LATENCY, METAL, Model, NOISE, Params, SPECS, STICK, Voice};
 use std::{f32::consts::TAU, process::Command};
 
-/// Controls that wait for a later stage.
-const PENDING: [&str; 3] = ["crush", "highcut", "room"];
-const MODELS: [Model; 2] = [Model::M808, Model::Plate];
+const MODELS: [Model; 3] = [Model::M808, Model::Ring, Model::Plate];
 use Articulation::{Bell, Closed, Knob, Open, Pedal};
 
 /// Render hits at the given sample positions until the voice ends.
@@ -97,15 +95,16 @@ fn invalid_values_return_errors() {
     }
     assert!(v.hit(&with(&[("quality", 0.5)]), 1., Knob).is_err());
     assert!(v.hit(&with(&[("decay", f32::INFINITY)]), 1., Knob).is_err());
-    // Two models wait for later stages.
-    for model in [Model::Ring, Model::Wav] {
-        assert!(v.hit(&Params { model, ..p }, 1., Knob).is_err());
+    // The WAV model waits for a later stage.
+    let wav = Params {
+        model: Model::Wav,
+        ..p
+    };
+    assert!(v.hit(&wav, 1., Knob).is_err());
+    for cc4 in [-1., 128., f32::NAN] {
+        assert!(v.control(&p, cc4).is_err());
     }
-    for id in PENDING {
-        let s = SPECS.iter().find(|s| s.id == id).unwrap();
-        let other = if s.start == s.min { s.max } else { s.min };
-        assert!(v.hit(&with(&[(id, other)]), 1., Knob).is_err(), "{id}");
-    }
+    assert!(v.control(&with(&[("decay", 1.)]), 0.).is_err());
     assert_eq!(v.remaining(), 0);
     // An error does not disturb a ringing tail.
     let left = v.hit(&p, 1., Open).unwrap();
@@ -123,6 +122,9 @@ fn block_size_does_not_change_audio() {
             ("bloom", 0.8),
             ("bell", 0.3),
             ("lowcut", 400.),
+            ("room", 0.3),
+            ("crush", 0.3),
+            ("highcut", 9000.),
         ]);
         p.model = model;
         let run = |chunk: usize| {
@@ -156,10 +158,9 @@ fn block_size_does_not_change_audio() {
     }
 }
 
-fn check_limits(rate: u32) {
-    let ready = || SPECS.iter().filter(|s| !PENDING.contains(&s.id));
+fn check_limits(model: Model, rate: u32) {
     let mut cases = Vec::new();
-    for s in ready() {
+    for s in SPECS {
         for v in [s.min, s.max] {
             cases.push(with(&[(s.id, v)]));
         }
@@ -167,7 +168,7 @@ fn check_limits(rate: u32) {
     // Every control at an end, and the loudest combinations.
     for high in [false, true] {
         let mut p = Params::default();
-        for s in ready() {
+        for s in SPECS {
             p.set(s.id, if high { s.max } else { s.min });
         }
         for (lowcut, output) in [(20., 0.), (12000., 0.), (6000., -6.)] {
@@ -181,14 +182,7 @@ fn check_limits(rate: u32) {
         }
     }
     let quarter = rate as usize / 40;
-    let plates: Vec<_> = cases
-        .iter()
-        .map(|&p| Params {
-            model: Model::Plate,
-            ..p
-        })
-        .collect();
-    cases.extend(plates);
+    cases.iter_mut().for_each(|p| p.model = model);
     for p in &cases {
         // A burst of hits piles up energy.
         let hits: Vec<_> = (0..6)
@@ -201,21 +195,28 @@ fn check_limits(rate: u32) {
         assert!(peak(&out) > 1e-6, "silent: {p:?}");
     }
 }
-#[test]
-fn limits_at_44100() {
-    check_limits(44100);
+macro_rules! limits {
+    ($($name:ident $model:ident $rate:literal)*) => {
+        $(#[test]
+        fn $name() {
+            check_limits(Model::$model, $rate);
+        })*
+    };
 }
-#[test]
-fn limits_at_48000() {
-    check_limits(48000);
-}
-#[test]
-fn limits_at_96000() {
-    check_limits(96000);
-}
-#[test]
-fn limits_at_192000() {
-    check_limits(192000);
+// Separate tests run in parallel.
+limits! {
+    limits_808_44100 M808 44100
+    limits_808_48000 M808 48000
+    limits_808_96000 M808 96000
+    limits_808_192000 M808 192000
+    limits_ring_44100 Ring 44100
+    limits_ring_48000 Ring 48000
+    limits_ring_96000 Ring 96000
+    limits_ring_192000 Ring 192000
+    limits_plate_44100 Plate 44100
+    limits_plate_48000 Plate 48000
+    limits_plate_96000 Plate 96000
+    limits_plate_192000 Plate 192000
 }
 
 #[test]
@@ -275,7 +276,7 @@ fn loudness_grows_with_velocity() {
 }
 
 #[test]
-fn every_ready_control_changes_the_sound() {
+fn every_control_changes_the_sound() {
     // Half-open: both ends of the pedal range are audible.
     // The swell needs a bloom, and the bell needs an open low end.
     let base = [("pedal", 0.5), ("bloom", 0.5), ("lowcut", 1000.)];
@@ -289,7 +290,7 @@ fn every_ready_control_changes_the_sound() {
 }
 fn every_control(base: Params) {
     let start = one(&base, 0.7, Knob, 48000, 0);
-    for s in SPECS.iter().filter(|s| !PENDING.contains(&s.id)) {
+    for s in SPECS {
         for v in [s.min, s.max] {
             let mut p = base;
             if p.get(s.id) == Some(v) {
@@ -340,28 +341,34 @@ fn closing_chokes_the_ringing_hat() {
     }
 }
 
+/// Compare the steepest step in the 20 ms after closing with the 20 ms before it.
+/// The sound is partly noise, so the same ratio without closing is the reference.
 fn check_closing(p: &Params) {
     let ms = |t: f32| (t * 48.) as usize;
     // The closing leaves the engine this late.
     let close = ms(300.) + LATENCY;
-    let mut worst = [0f32; 2];
-    for seed in 1..=64 {
-        // Velocity 0 makes the chick inaudible and leaves only the damping.
-        for (i, velocity) in [0., 0.8].into_iter().enumerate() {
-            let mut v = Voice::new(48000, seed).unwrap();
-            let [l, _] = play(&mut v, p, &[(0, 1., Open), (ms(300.), velocity, Pedal)]);
-            let before = steepest(&l[close - ms(20.)..close]);
-            let after = steepest(&l[close - 1..(close + ms(20.)).min(l.len())]);
-            worst[i] = worst[i].max(after / before);
-        }
-    }
-    println!(
-        "{:?}: largest step against the ringing sound, damping and chick: {worst:?}",
-        p.model
-    );
-    assert!(worst[0] <= 1.);
-    // The chick is a new sound, but it must stay under the ringing hat.
-    assert!(worst[1] <= 1.1);
+    let ratio = |seed: u64, velocity: Option<f32>| {
+        let mut v = Voice::new(48000, seed).unwrap();
+        let mut hits = vec![(0, 1., Open)];
+        hits.extend(velocity.map(|velocity| (ms(300.), velocity, Pedal)));
+        let [l, _] = play(&mut v, p, &hits);
+        let before = steepest(&l[close - ms(20.)..close]);
+        steepest(&l[close - 1..(close + ms(20.)).min(l.len())]) / before
+    };
+    // Velocity 0 makes the chick inaudible and leaves only the damping.
+    let [ringing, damped, chick] = [None, Some(0.), Some(0.8)].map(|velocity| {
+        let mut all: Vec<_> = (1..=64).map(|seed| ratio(seed, velocity)).collect();
+        all.sort_by(f32::total_cmp);
+        let over = all.iter().filter(|v| **v > 1.).count();
+        println!(
+            "{:?} {velocity:?}: median {:.2}, worst {:.2}, {over} of 64 above 1",
+            p.model, all[32], all[63]
+        );
+        (all[32], all[63])
+    });
+    assert!(damped.0 <= ringing.0 && damped.1 <= ringing.1.max(1.));
+    // The chick is a new sound, but it must stay under the ringing one.
+    assert!(chick.0 <= 1. && chick.1 <= 1.25);
 }
 #[test]
 fn closing_the_hat_does_not_jump() {
@@ -375,15 +382,45 @@ fn closing_the_crash_does_not_jump() {
 #[test]
 fn repeated_hits_differ_without_vary() {
     // Only the metal: its phases go on between the hits, even through silence.
-    let p = with(&[("vary", 0.)]);
-    let mut v = Voice::new(48000, 1).unwrap();
-    v.solo(METAL);
-    let n = 24000;
-    let [l, _] = play(&mut v, &p, &[(0, 1., Closed), (n, 1., Closed)]);
-    let (a, b) = (&l[..2000], &l[n..n + 2000]);
-    let change: f32 = a.iter().zip(b).map(|(a, b)| (a - b).powi(2)).sum();
-    let level: f32 = a.iter().map(|v| v * v).sum();
-    assert!(change > 0.1 * level, "{change} {level}");
+    for model in [Model::M808, Model::Ring] {
+        let mut p = with(&[("vary", 0.)]);
+        p.model = model;
+        let mut v = Voice::new(48000, 1).unwrap();
+        v.solo(METAL);
+        let n = 24000;
+        let [l, _] = play(&mut v, &p, &[(0, 1., Closed), (n, 1., Closed)]);
+        let (a, b) = (&l[..2000], &l[n..n + 2000]);
+        let change: f32 = a.iter().zip(b).map(|(a, b)| (a - b).powi(2)).sum();
+        let level: f32 = a.iter().map(|v| v * v).sum();
+        assert!(change > 0.1 * level, "{model:?}: {change} {level}");
+    }
+}
+
+#[test]
+fn effects_reach_the_output() {
+    for model in MODELS {
+        let base = Params {
+            model,
+            ..with(&[("pedal", 1.), ("lowcut", 1000.), ("vary", 0.)])
+        };
+        let dry = one(&base, 1., Knob, 48000, 0);
+        // The room adds a tail, the high cut removes the top.
+        let room = one(&change(base, &[("room", 1.)]), 1., Closed, 48000, 0);
+        let closed = one(&base, 1., Closed, 48000, 0);
+        assert!(room[0].len() > closed[0].len() + 4800);
+        let dark = one(&change(base, &[("highcut", 3000.)]), 1., Knob, 48000, 0);
+        assert!(centroid(&dark[0], 0.) < 0.7 * centroid(&dry[0], 0.));
+        // Values just inside the range are close to the bypass.
+        let near = one(&change(base, &[("highcut", 19990.)]), 1., Knob, 48000, 0);
+        assert!((rms_db(&near[0]) - rms_db(&dry[0])).abs() < 1.);
+        for (id, v) in [("crush", 0.01), ("room", 0.01)] {
+            let near = one(&change(base, &[(id, v)]), 1., Knob, 48000, 0);
+            let error: Vec<_> = dry[0].iter().zip(&near[0]).map(|(a, b)| a - b).collect();
+            let ratio = rms_db(&error) - rms_db(&dry[0]);
+            println!("{model:?} {id} {v}: change {ratio:.1} dB");
+            assert!(ratio < -10., "{model:?} {id}: {ratio}");
+        }
+    }
 }
 
 #[test]
@@ -504,15 +541,149 @@ fn changing_the_model_fades_the_old_tail() {
 
 #[test]
 fn reset_fades_to_silence() {
+    for model in MODELS {
+        let mut p = with(&[("room", 1.), ("crush", 0.2), ("lowcut", 500.)]);
+        p.model = model;
+        let mut v = Voice::new(48000, 1).unwrap();
+        v.hit(&p, 1., Open).unwrap();
+        let (mut l, mut r) = (vec![0.; 1000], vec![0.; 1000]);
+        v.render(&mut l, &mut r);
+        let last = l[999];
+        v.reset();
+        v.render(&mut l, &mut r);
+        assert!((l[0] - last).abs() < 1e-6);
+        // A straight fade: no step is larger than its share of 1 ms.
+        assert!(steepest(&l) <= last.abs() / 47.);
+        assert!(l[49..].iter().chain(&r[49..]).all(|&v| v == 0.));
+    }
+}
+
+/// Render blocks of 64 samples and set live controls before each of them.
+fn live(
+    p: &Params,
+    how: Articulation,
+    blocks: usize,
+    mut at: impl FnMut(usize) -> (Params, f32),
+) -> (Vec<f32>, usize) {
     let mut v = Voice::new(48000, 1).unwrap();
-    v.hit(&Params::default(), 1., Open).unwrap();
-    let (mut l, mut r) = (vec![0.; 1000], vec![0.; 1000]);
-    v.render(&mut l, &mut r);
-    let last = l[999];
-    v.reset();
-    v.render(&mut l, &mut r);
-    assert!((l[0] - last).abs() < 1e-6);
-    assert!(l[49..].iter().chain(&r[49..]).all(|&v| v == 0.));
+    v.hit(p, 1., how).unwrap();
+    let mut out = vec![0.; blocks * 64];
+    for (i, l) in out.chunks_mut(64).enumerate() {
+        let (p, cc4) = at(i);
+        v.control(&p, cc4).unwrap();
+        v.render(l, &mut [0.; 64]);
+    }
+    (out, v.remaining())
+}
+
+#[test]
+fn unchanged_controls_leave_the_sound_alone() {
+    for model in MODELS {
+        let mut p = with(&[("pedal", 1.), ("lowcut", 500.), ("bloom", 0.5)]);
+        p.model = model;
+        let [mut l, _] = one(&p, 1., Knob, 48000, 0);
+        l.resize(200 * 64, 0.);
+        assert!(live(&p, Knob, 200, |_| (p, 0.)).0 == l, "{model:?}");
+    }
+}
+
+#[test]
+fn fast_automation_does_not_click() {
+    for model in MODELS {
+        for (id, low, high) in [
+            ("pedal", 0., 1.),
+            ("lowcut", 20., 12000.),
+            ("size", 0., 1.),
+            ("highcut", 2000., 20000.),
+            ("tune", -24., 24.),
+            ("density", 0., 1.),
+            ("drive", 0., 30.),
+        ] {
+            // No stick and no noise: only the ringing sound can make a step.
+            let mut p = crash(&[("decay", 8000.), ("damp", 0.), ("stick", 0.), ("noise", 0.)]);
+            p.model = model;
+            let mut fixed = 0f32;
+            for value in [low, high, (low + high) / 2.] {
+                let q = change(p, &[(id, value)]);
+                let out = live(&q, Knob, 400, |_| (q, 0.)).0;
+                fixed = fixed.max(steepest(&out[2000..]));
+            }
+            // From one end to the other every 13 ms.
+            let out = live(&p, Knob, 400, |i| {
+                let value = if i / 10 % 2 == 0 { high } else { low };
+                (change(p, &[(id, value)]), 0.)
+            })
+            .0;
+            assert!(out.iter().all(|v| v.is_finite() && v.abs() <= 1.));
+            let moving = steepest(&out[2000..]);
+            println!("{model:?} {id}: step {moving:.3}, fixed control {fixed:.3}");
+            assert!(moving <= 1.25 * fixed, "{model:?} {id}");
+        }
+    }
+}
+
+#[test]
+fn live_pedal_and_cc4_choke_the_tail() {
+    let level = |x: &[f32], ms: usize| rms_db(&x[ms * 48..(ms + 5) * 48]);
+    for model in MODELS {
+        let mut p = crash(&[("bloom", 0.5)]);
+        p.model = model;
+        let closed = change(p, &[("pedal", 0.)]);
+        // Close after 200 ms.
+        let by_knob = |how| live(&p, how, 300, |i| (if i < 150 { p } else { closed }, 0.));
+        let by_cc4 = |how| live(&p, how, 300, |i| (p, if i < 150 { 0. } else { 127. }));
+        for (name, (out, left), chokes) in [
+            ("pedal knob, knob hit", by_knob(Knob), true),
+            ("pedal knob, open hit", by_knob(Open), false),
+            ("CC4, knob hit", by_cc4(Knob), true),
+            ("CC4, open hit", by_cc4(Open), true),
+        ] {
+            let drop = level(&out, 190) - level(&out, 280);
+            println!("{model:?} {name}: {drop:.1} dB in 80 ms, {left} samples left");
+            assert_eq!(drop > 40., chokes, "{model:?} {name}");
+            assert_eq!(left < 4800, chokes, "{model:?} {name}");
+        }
+    }
+}
+
+#[test]
+fn opening_the_pedal_lets_the_sound_ring() {
+    let closed = crash(&[("pedal", 0.)]);
+    let open = crash(&[]);
+    let (_, short) = live(&closed, Knob, 10, |_| (closed, 0.));
+    let (_, long) = live(&closed, Knob, 10, |_| (open, 0.));
+    assert!(long > 10 * short, "{short} {long}");
+    // Constant automation cannot keep a voice longer than 12 s.
+    let p = crash(&[("decay", 8000.), ("damp", 0.), ("size", 1.), ("bloom", 0.)]);
+    let blocks = 12 * 48000 / 64;
+    let (_, left) = live(&p, Knob, blocks, |i| {
+        (change(p, &[("color", (i % 2) as f32)]), 0.)
+    });
+    assert!(left <= LATENCY, "{left}");
+}
+
+#[test]
+fn a_fast_closing_pedal_adds_a_chick() {
+    // Energy of the high band in the 20 ms after the contact.
+    let p = with(&[("pedal", 1.), ("decay", 3000.), ("vary", 0.), ("choke", 1.)]);
+    let close = |ms: usize| {
+        let blocks = ms * 48 / 64;
+        let out = live(&p, Knob, 600, |i| {
+            let past = i.saturating_sub(150) as f32 / blocks.max(1) as f32;
+            (change(p, &[("pedal", 1. - past.min(1.))]), 0.)
+        })
+        .0;
+        // The loudest 2 ms after the sound has fallen.
+        let end = 200 * 48 + ms * 48 + LATENCY;
+        let start = if ms < 50 { end + 400 } else { end - 48 * 20 };
+        out[start..start + 48 * 40]
+            .chunks(96)
+            .map(rms_db)
+            .fold(f32::MIN, f32::max)
+    };
+    let (fast, slow) = (close(0), close(400));
+    println!("after closing in 0 and 400 ms: {fast:.1} and {slow:.1} dB");
+    assert!(fast > slow + 10.);
 }
 
 #[test]
@@ -561,7 +732,7 @@ fn cli_writes_stereo_float_and_protects_files() {
     std::fs::remove_file(&path).unwrap();
     for (bad, message) in [
         ("synth --model wav", "not available yet"),
-        ("synth --room 1", "not available yet"),
+        ("synth --model wav --room 1", "not available yet"),
         ("synth --kit gong", "kit must be"),
         ("synth --decay 9000", "decay must be"),
         ("synth --what 1", "unknown option"),
