@@ -64,7 +64,9 @@ pub struct Bank {
     pub step: [f32; COUNT],
 }
 impl Bank {
+    /// The phases stand still until the next hit sets the steps.
     pub fn reset(&mut self, rng: &mut Rng) {
+        self.step = [0.; COUNT];
         self.phase = std::array::from_fn(|_| (0.5 + 0.5 * rng.next()).fract());
     }
     #[inline]

@@ -8,6 +8,7 @@ use crate::{
     mix as scramble, osc,
     plate::{Dome, Form, Plate, Strike},
     ring::{Ring, modulate},
+    tape::Tape,
 };
 use phosphor_core::{Room, clip, db};
 use std::f32::consts::TAU;
@@ -30,6 +31,13 @@ impl Env {
     fn hit(&mut self, gain: f32) {
         let energy = self.level * self.level;
         self.level = (energy + gain * gain / (1. + 0.5 * energy)).sqrt();
+    }
+    /// A hit of a recording, which also dies away by itself: nothing piles up.
+    /// Returns the shares of the old sound and of the new one.
+    fn play(&mut self, gain: f32) -> [f32; 2] {
+        let old = self.level;
+        self.level = old.max(gain);
+        [old, gain].map(|v| v / self.level.max(1e-9))
     }
     fn energy(&self) -> f32 {
         self.level * self.level
@@ -197,7 +205,10 @@ struct Touch {
 const METAL_LEVEL: f32 = 2.;
 const CROSS_LEVEL: f32 = 0.8;
 const PLATE_LEVEL: f32 = 0.4;
+const WAV_LEVEL: f32 = 0.3;
 const NOISE_LEVEL: f32 = 1.;
+/// Border of the two bands of a recording, in Hz.
+const WAV_SPLIT: f32 = 4500.;
 const STICK_LEVEL: f32 = 1.3;
 const BELL_LEVEL: f32 = 0.5;
 /// Bloom: gain for a unit of low energy, and the limit of this gain.
@@ -230,6 +241,8 @@ pub struct Voice {
     random: Rng,
     bank: osc::Bank,
     plate: Box<Plate>,
+    /// Source of the WAV model.
+    tape: Option<Tape>,
     dome: Dome,
     bloom: Bloom,
     /// Amount of bloom, its current gain and the change per host sample.
@@ -299,6 +312,7 @@ impl Voice {
             random: Rng::new(seed),
             bank: Default::default(),
             plate: Box::new(Plate::new()),
+            tape: None,
             dome: Default::default(),
             bloom: Default::default(),
             amount: 0.,
@@ -339,6 +353,13 @@ impl Voice {
         voice.reset();
         Ok(voice)
     }
+    /// Take a recording for the WAV model: left and right at the rate `from`.
+    /// This allocates. On an error nothing changes.
+    pub fn load(&mut self, channels: &[Vec<f32>; 2], from: u32) -> Result<(), &'static str> {
+        self.tape = Some(Tape::new(channels, from, self.rate as u32)?);
+        self.reset();
+        Ok(())
+    }
     /// Bits METAL, NOISE and STICK select the audible layers of the next hits,
     /// 0 plays all.
     pub fn solo(&mut self, mask: u32) {
@@ -370,6 +391,7 @@ impl Voice {
         self.env = Default::default();
         self.stick = Default::default();
         self.plate.clear();
+        self.tape.iter_mut().for_each(Tape::clear);
         self.dome = Default::default();
         self.bloom.clear();
         (self.surge, self.slope) = (0., 0.);
@@ -393,8 +415,8 @@ impl Voice {
         if !(0.0..=1.).contains(&velocity) {
             return Err("velocity must be 0..1");
         }
-        if p.model == Model::Wav {
-            return Err("the wav model is not available yet");
+        if p.model == Model::Wav && self.tape.is_none() {
+            return Err("the wav model needs a WAV file");
         }
         if self.left > 0 && self.now.model != p.model {
             // Another source: fade the old one in 1 ms.
@@ -458,10 +480,9 @@ impl Voice {
 
         if how == Articulation::Pedal {
             // A pedal that was open closes harder.
-            self.chick(gain * (0.16 + 0.08 * before));
+            self.chick(gain * (0.16 + 0.08 * before), fresh);
         } else {
-            self.env[0].hit(gain * db(balance));
-            self.env[1].hit(gain * db(-balance));
+            self.strike([gain * db(balance), gain * db(-balance)], fresh);
             if p.model == Model::Plate {
                 let strike = Strike {
                     gain,
@@ -482,10 +503,23 @@ impl Voice {
         self.left = self.length();
         Ok(self.left)
     }
+    /// Add energy to both bands.
+    fn strike(&mut self, gains: [f32; 2], fresh: bool) {
+        if let Some(tape) = self.tape.as_mut().filter(|_| self.now.model == Model::Wav) {
+            tape.strike(std::array::from_fn(|i| self.env[i].play(gains[i])));
+            if fresh {
+                // A recording has its own attack.
+                self.env.iter_mut().for_each(|e| e.out = e.level);
+            }
+            return;
+        }
+        for (env, gain) in self.env.iter_mut().zip(gains) {
+            env.hit(gain);
+        }
+    }
     /// The two plates meet: a quiet knock on the high modes, without the stick.
-    fn chick(&mut self, gain: f32) {
-        self.env[0].hit(gain * 0.3);
-        self.env[1].hit(gain);
+    fn chick(&mut self, gain: f32, fresh: bool) {
+        self.strike([gain * 0.3, gain], fresh);
         if self.now.model == Model::Plate {
             let strike = Strike {
                 gain,
@@ -539,6 +573,10 @@ impl Voice {
         for (i, step) in self.bank.step.iter_mut().enumerate() {
             *step = (osc::hz(i, p.clang, cross) * pitch / rate).min(0.45);
         }
+        let wav = p.model == Model::Wav;
+        if let Some(tape) = &mut self.tape {
+            tape.tune((p.tune / 12. + touch.cents / 1200.).exp2(), rate);
+        }
         let shift = (p.tune / 24. - p.size / 2.).exp2();
         let bands = [3440. * shift, 7100. * shift];
         let width = if cross { [0.8, 0.8] } else { [2.5, 2.] };
@@ -547,9 +585,18 @@ impl Voice {
         let hot = self.rate * self.factor as f32;
         let [hot_a, hot_b] = BUTTERWORTH.map(|q| svf(p.lowcut, q, hot));
         let [top_a, top_b] = BUTTERWORTH.map(|q| svf(p.highcut, q, self.rate));
+        let split = svf(WAV_SPLIT, 0.5, rate);
         let shape = [
-            svf(bands[0], width[0], rate),
-            svf(bands[1], width[1], rate),
+            if wav {
+                split
+            } else {
+                svf(bands[0], width[0], rate)
+            },
+            if wav {
+                split
+            } else {
+                svf(bands[1], width[1], rate)
+            },
             svf(7500. * (0.7 * color).exp2(), 0.6, rate),
             tilt(color, rate),
             cut_a,
@@ -634,7 +681,8 @@ impl Voice {
         let metal = match p.model {
             Model::Plate => PLATE_LEVEL,
             Model::Cross => CROSS_LEVEL,
-            _ => METAL_LEVEL,
+            Model::Wav => WAV_LEVEL,
+            Model::M808 => METAL_LEVEL,
         };
         self.goal[METAL_GAIN] = metal * audible(METAL);
         self.goal[NOISE_GAIN] = NOISE_LEVEL * p.noise * audible(NOISE);
@@ -665,8 +713,16 @@ impl Voice {
             .iter()
             .zip(self.times)
             .map(|(env, t60)| env.left(t60, gain))
-            .fold(0.006, f32::max)
-            .max(self.dome.left(80. + gain) / rate);
+            .fold(0.006, f32::max);
+        if let Some(tape) = self
+            .tape
+            .as_ref()
+            .filter(|_| p.model == Model::Wav && p.noise == 0.)
+        {
+            // Nothing sounds behind the end of the recording.
+            seconds = seconds.min(tape.left(rate).max(0.006));
+        }
+        seconds = seconds.max(self.dome.left(80. + gain) / rate);
         if p.model == Model::Plate {
             let bloom = if p.bloom > 0. { BLOOM_LIMIT } else { 0. };
             seconds = seconds.max(self.plate.left(80. + gain, bloom) / rate);
@@ -728,7 +784,7 @@ impl Voice {
             // The trail is far behind when the pedal closes fast.
             let speed = self.trail - self.open;
             if before >= CONTACT && self.open < CONTACT && speed > 0.1 {
-                self.chick(0.24 * speed * self.touch.gain);
+                self.chick(0.24 * speed * self.touch.gain, false);
             }
             self.left = self.length();
         }
@@ -784,6 +840,9 @@ impl Voice {
             for (y, wet) in y.iter_mut().zip(wet) {
                 *y += m[ROOM] * wet;
             }
+        } else {
+            // Frozen echoes would come back with the room. Free once cleared.
+            self.room.clear();
         }
         // Round off peaks close to full scale.
         let y = y.map(|y| y * m[OUTPUT]).map(|y| {
@@ -805,10 +864,17 @@ impl Voice {
     fn electric(&mut self) -> [f32; 2] {
         self.ring.advance();
         let cross = self.now.model == Model::Cross;
+        let wav = self.now.model == Model::Wav;
         let mut inner = [[0.; 2]; 4];
         for frame in &mut inner[..self.factor] {
             self.glide();
-            let tones = if cross {
+            let tape = self.tape.as_mut().filter(|_| wav);
+            let tape = tape.map(|t| t.next(self.glide));
+            let tones = if wav {
+                // Keeps their phases running for the next hit of another model.
+                self.bank.skip(1);
+                [0.; osc::COUNT]
+            } else if cross {
                 self.bank.next_cross()
             } else {
                 self.bank.next()
@@ -818,6 +884,17 @@ impl Voice {
             let bell = self.dome.next();
             let mut metal = [0.; 2];
             for (channel, side) in self.sides.iter_mut().enumerate() {
+                if let Some(bands) = tape {
+                    // Both bands add up to the recording.
+                    let sign = [1., -1.][channel];
+                    let (m, shape) = (&self.mix, &self.shape.now);
+                    let [low, high] =
+                        bands.map(|[middle, side]| m[MIDDLE] * middle + sign * m[SIDE] * side);
+                    let low = side.bands[0].low(low, &shape[LOW_BAND]);
+                    let high = high - side.bands[1].low(high, &shape[HIGH_BAND]);
+                    metal[channel] = low * env[0] + high * env[1] + bell;
+                    continue;
+                }
                 let gains = &self.mix[[LEFT, RIGHT][channel]..];
                 let tone: f32 = tones.iter().zip(gains).map(|(t, g)| t * g).sum();
                 let low = side.bands[0].band(tone, &self.shape.now[LOW_BAND]) * env[0];

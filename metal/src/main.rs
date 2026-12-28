@@ -18,7 +18,8 @@ metal bench
 Output is stereo 32-bit float WAV. Existing files are protected.
 Options:
   --kit hat|ride|crash (starting point, later options change it)
-  --model 808|cross|plate (wav is not available yet)
+  --model 808|cross|plate|wav
+  --wav FILE (recording for the wav model, which it selects)
   --velocity 0..1 (default 1) --seed INTEGER (default 1)
   --rate 32000..384000 (default 48000)";
 
@@ -333,6 +334,8 @@ fn bench() -> Result<()> {
     );
     let hat = cross;
     cross.model = Model::Cross;
+    let mut recording = hat;
+    recording.model = Model::Wav;
     let ring = |mut p: Params| {
         (p.ring, p.ringsweep, p.ringown) = (0.8, 24., 0.5);
         p
@@ -357,12 +360,21 @@ fn bench() -> Result<()> {
             ring(kit(Kit::Crash, full)),
             false,
         ),
+        ("WAV, eight hits at once, quality 2", recording, false),
     ];
+    let wave = |hz: f32| (0..RATE * 8).map(|i| (i as f32 * hz).sin()).collect();
+    let wave = [wave(0.3), wave(0.4)];
     println!("Stereo, {RATE} Hz, blocks of 128 samples, median of 7 runs");
     for (about, p, moving) in cases {
         let mut times = Vec::new();
         for _ in 0..7 {
             let mut voice = Voice::new(RATE, SEED)?;
+            if p.model == Model::Wav {
+                voice.load(&wave, RATE)?;
+                for _ in 0..7 {
+                    voice.hit(&p, 1., Articulation::Open)?;
+                }
+            }
             voice.hit(&p, 1., Articulation::Open)?;
             let (mut l, mut r) = ([0.; 128], [0.; 128]);
             let blocks = RATE as usize * 4 / 128;
@@ -408,6 +420,7 @@ fn run() -> Result<()> {
         _ => return Err(help().into()),
     };
     let mut out = PathBuf::from(if synth { "metal.wav" } else { "audition" });
+    let mut recording = None;
     let (mut p, mut velocity, mut seed, mut rate) = (Params::default(), 1f32, SEED, RATE);
     while let Some(key) = args.next() {
         let v = args.next().ok_or(format!("missing value for {key}"))?;
@@ -422,6 +435,15 @@ fn run() -> Result<()> {
                 "crash" => Kit::Crash,
                 _ => return Err("kit must be hat, ride or crash".into()),
             }),
+            "--wav" if synth => {
+                let file = std::fs::read(&v).map_err(|e| format!("{v}: {e}"))?;
+                if file.len() > 16 << 20 {
+                    return Err(format!("{v}: larger than 16 MiB").into());
+                }
+                let audio = phosphor_core::read_stereo(&file[..]);
+                recording = Some(audio.map_err(|e| format!("{v}: {e}"))?);
+                p.model = Model::Wav;
+            }
             "--model" if synth => {
                 let v = v.to_lowercase();
                 p.model = Model::ALL
@@ -448,7 +470,13 @@ fn run() -> Result<()> {
         return audition(cymbal, &out, rate);
     }
     let hits = [at(0., velocity, Articulation::Knob)];
-    let audio = render(&mut Voice::new(rate, seed)?, &p, &hits, rate)?;
+    let mut voice = Voice::new(rate, seed)?;
+    if let Some((channels, from)) = &recording {
+        voice.load(channels, *from)?;
+    } else if p.model == Model::Wav {
+        return Err("the wav model needs a recording: --wav FILE".into());
+    }
+    let audio = render(&mut voice, &p, &hits, rate)?;
     save(&out, &audio, rate)?;
     println!(
         "{}  {:.0} ms",

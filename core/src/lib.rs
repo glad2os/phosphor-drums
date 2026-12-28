@@ -49,6 +49,39 @@ impl Halfband {
 
 /// Read a WAV and average its channels.
 pub fn read_mono(input: impl Read) -> Result<(Vec<f32>, u32), Box<dyn Error>> {
+    let mut mono = Vec::new();
+    let rate = read(input, |channel, channels, x| {
+        if channel == 0 {
+            mono.push(0.);
+        }
+        *mono.last_mut().unwrap() += x / channels as f32;
+    })?;
+    if mono.iter().any(|x| !x.is_finite()) {
+        return Err("non-finite sample".into());
+    }
+    Ok((mono, rate))
+}
+/// Left and right.
+pub type Stereo = [Vec<f32>; 2];
+/// Read the first two channels of a WAV. A mono file fills both.
+pub fn read_stereo(input: impl Read) -> Result<(Stereo, u32), Box<dyn Error>> {
+    let mut stereo = [Vec::new(), Vec::new()];
+    let rate = read(input, |channel, channels, x| {
+        if channel < 2 {
+            stereo[channel].push(x);
+        }
+        if channels == 1 {
+            stereo[1].push(x);
+        }
+    })?;
+    if stereo.iter().flatten().any(|x| !x.is_finite()) {
+        return Err("non-finite sample".into());
+    }
+    Ok((stereo, rate))
+}
+/// Call `push` with the channel, the number of channels and the sample.
+/// Returns the rate.
+fn read(input: impl Read, mut push: impl FnMut(usize, usize, f32)) -> Result<u32, Box<dyn Error>> {
     let mut r = hound::WavReader::new(input)?;
     let spec = r.spec();
     let channels = spec.channels as usize;
@@ -58,29 +91,19 @@ pub fn read_mono(input: impl Read) -> Result<(Vec<f32>, u32), Box<dyn Error>> {
     {
         return Err("unsupported WAV".into());
     }
-    let mut mono = Vec::new();
-    let mut push = |i: usize, x: f32| {
-        if i.is_multiple_of(channels) {
-            mono.push(0.);
-        }
-        *mono.last_mut().unwrap() += x / channels as f32;
-    };
     match spec.sample_format {
         hound::SampleFormat::Float => {
             for (i, x) in r.samples::<f32>().enumerate() {
-                push(i, x?);
+                push(i % channels, channels, x?);
             }
         }
         hound::SampleFormat::Int => {
             for (i, x) in r.samples::<i32>().enumerate() {
-                push(i, x? as f32);
+                push(i % channels, channels, x? as f32);
             }
         }
     }
-    if mono.iter().any(|x| !x.is_finite()) {
-        return Err("non-finite sample".into());
-    }
-    Ok((mono, spec.sample_rate))
+    Ok(spec.sample_rate)
 }
 
 // Blackman-windowed sinc, centred at each output time. Cache fractional

@@ -15,15 +15,20 @@ const SEED: u64 = 1;
 fn guard<T>(fallback: T, f: impl FnOnce() -> T) -> T {
     catch_unwind(AssertUnwindSafe(f)).unwrap_or(fallback)
 }
-/// `wav` is reserved for the WAV model: pass null and 0 until it exists.
+/// `wav` is a file for the WAV model, or null and 0.
 /// Returns null for an unsupported sample rate or an unusable WAV.
 #[unsafe(no_mangle)]
-extern "C" fn pm_new(rate: u32, wav: *const u8, bytes: usize) -> *mut Voice {
-    if !wav.is_null() && bytes > 0 {
-        return ptr::null_mut();
-    }
-    guard(None, || Voice::new(rate, SEED).ok())
-        .map_or(ptr::null_mut(), |v| Box::into_raw(Box::new(v)))
+unsafe extern "C" fn pm_new(rate: u32, wav: *const u8, bytes: usize) -> *mut Voice {
+    guard(None, || {
+        let mut voice = Voice::new(rate, SEED).ok()?;
+        if !wav.is_null() && bytes > 0 {
+            let file = unsafe { slice::from_raw_parts(wav, bytes) };
+            let (channels, from) = phosphor_core::read_stereo(file).ok()?;
+            voice.load(&channels, from).ok()?;
+        }
+        Some(voice)
+    })
+    .map_or(ptr::null_mut(), |v| Box::into_raw(Box::new(v)))
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn pm_free(e: *mut Voice) {
@@ -130,7 +135,24 @@ mod tests {
     static COUNTER: Counter = Counter;
 
     fn engine(rate: u32) -> *mut Voice {
-        pm_new(rate, ptr::null(), 0)
+        unsafe { pm_new(rate, ptr::null(), 0) }
+    }
+    /// Half a second of mono noise as a WAV file.
+    fn recording() -> Vec<u8> {
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 44100,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut file = std::io::Cursor::new(Vec::new());
+        let mut writer = hound::WavWriter::new(&mut file, spec).unwrap();
+        let mut rng = crate::Rng::new(3);
+        for _ in 0..22050 {
+            writer.write_sample((rng.next() * 9000.) as i16).unwrap();
+        }
+        writer.finalize().unwrap();
+        file.into_inner()
     }
     fn start(model: f32) -> Hit {
         let p = Params::default();
@@ -147,12 +169,13 @@ mod tests {
 
     #[test]
     fn hit_control_and_render_do_not_allocate() {
-        let e = unsafe { &mut *engine(48000) };
+        let file = recording();
+        let e = unsafe { &mut *pm_new(48000, file.as_ptr(), file.len()) };
         let (mut l, mut r) = ([0.; 480], [0.; 480]);
         let before = CALLS.get();
         for i in 0..90 {
-            let mut h = start((i % 3) as f32);
-            h.quality = (i / 3 % 3) as f32;
+            let mut h = start((i % 4) as f32);
+            h.quality = (i / 4 % 3) as f32;
             h.room = (i % 2) as f32;
             h.crush = (i % 4) as f32 / 3.;
             h.bloom = (i % 5) as f32 / 4.;
@@ -177,8 +200,10 @@ mod tests {
     #[test]
     fn errors_stop_the_voice() {
         assert!(engine(1).is_null());
-        // The WAV model does not exist yet.
-        assert!(pm_new(48000, [1u8; 9].as_ptr(), 9).is_null());
+        let file = recording();
+        for (n, rate) in [(9, 48000), (44, 48000), (file.len(), 1)] {
+            assert!(unsafe { pm_new(rate, file.as_ptr(), n) }.is_null());
+        }
         unsafe { pm_free(ptr::null_mut()) };
         let e = unsafe { &mut *engine(48000) };
         let (mut l, mut r) = ([0.; 200], [0.; 200]);

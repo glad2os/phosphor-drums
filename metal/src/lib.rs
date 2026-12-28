@@ -7,6 +7,7 @@ mod filter;
 mod osc;
 mod plate;
 mod ring;
+mod tape;
 mod voice;
 #[cfg(feature = "vst")]
 mod vst;

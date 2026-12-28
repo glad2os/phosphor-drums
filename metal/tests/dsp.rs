@@ -1,7 +1,7 @@
 use metal::{Articulation, Kit, LATENCY, METAL, Model, NOISE, Params, SPECS, STICK, Voice};
 use std::{f32::consts::TAU, process::Command};
 
-const MODELS: [Model; 3] = [Model::M808, Model::Cross, Model::Plate];
+const MODELS: [Model; 4] = [Model::M808, Model::Cross, Model::Plate, Model::Wav];
 use Articulation::{Bell, Closed, Knob, Open, Pedal};
 
 /// Render hits at the given sample positions until the voice ends.
@@ -19,8 +19,28 @@ fn play(v: &mut Voice, p: &Params, hits: &[(usize, f32, Articulation)]) -> [Vec<
     assert_eq!(v.remaining(), 0);
     out
 }
+/// An engine that can play every model. The recording is stereo noise at
+/// 44.1 kHz behind a silent start, 0.6 s long.
+fn voice(rate: u32, seed: u64, model: Model) -> Voice {
+    let mut v = Voice::new(rate, seed).unwrap();
+    if model == Model::Wav {
+        let mut state = 1u32;
+        let mut noise = |i: usize| {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            let decay = (i.max(500) as f32 / -9000.).exp();
+            if i < 500 {
+                0.
+            } else {
+                decay * state as i32 as f32 / 2147483648.
+            }
+        };
+        let wav = [0, 1].map(|_| (0..27000).map(&mut noise).collect());
+        v.load(&wav, 44100).unwrap();
+    }
+    v
+}
 fn one(p: &Params, velocity: f32, how: Articulation, rate: u32, solo: u32) -> [Vec<f32>; 2] {
-    let mut v = Voice::new(rate, 1).unwrap();
+    let mut v = voice(rate, 1, p.model);
     v.solo(solo);
     play(&mut v, p, &[(0, velocity, how)])
 }
@@ -95,7 +115,7 @@ fn invalid_values_return_errors() {
     }
     assert!(v.hit(&with(&[("quality", 0.5)]), 1., Knob).is_err());
     assert!(v.hit(&with(&[("decay", f32::INFINITY)]), 1., Knob).is_err());
-    // The WAV model waits for a later stage.
+    // The WAV model needs a recording.
     let wav = Params {
         model: Model::Wav,
         ..p
@@ -131,7 +151,7 @@ fn block_size_does_not_change_audio() {
         ]);
         p.model = model;
         let run = |chunk: usize| {
-            let mut v = Voice::new(48000, 5).unwrap();
+            let mut v = voice(48000, 5, model);
             let mut out = [Vec::new(), Vec::new()];
             // The last block ends in silence, before a new hit.
             for (velocity, how, n) in [
@@ -191,7 +211,7 @@ fn check_limits(model: Model, rate: u32) {
         let hits: Vec<_> = (0..6)
             .map(|i| (i * quarter, 1., [Open, Knob, Open][i % 3]))
             .collect();
-        let mut v = Voice::new(rate, 3).unwrap();
+        let mut v = voice(rate, 3, model);
         let out = play(&mut v, p, &hits);
         assert!(out.iter().flatten().all(|v| v.is_finite()), "{p:?}");
         assert!(peak(&out) <= 1., "{} {p:?}", peak(&out));
@@ -220,6 +240,10 @@ limits! {
     limits_plate_48000 Plate 48000
     limits_plate_96000 Plate 96000
     limits_plate_192000 Plate 192000
+    limits_wav_44100 Wav 44100
+    limits_wav_48000 Wav 48000
+    limits_wav_96000 Wav 96000
+    limits_wav_192000 Wav 192000
 }
 
 #[test]
@@ -235,6 +259,12 @@ fn seed_and_events_repeat_exactly() {
     // Let the very last sample end, or `reset` would fade it into the new hit.
     v.render(&mut [0.; 8], &mut [0.; 8]);
     v.reset();
+    assert!(play(&mut v, &p, &hits) == first);
+    // Also after another sound and a pause.
+    v.hit(&crash(&[("tune", 7.)]), 1., Knob).unwrap();
+    v.render(&mut [0.; 900], &mut [0.; 900]);
+    v.reset();
+    v.render(&mut [0.; 4321], &mut [0.; 4321]);
     assert!(play(&mut v, &p, &hits) == first);
 }
 
@@ -293,7 +323,11 @@ fn every_control_changes_the_sound() {
             model,
             ..with(&base)
         };
-        every_control(base, |id| !id.starts_with("ring") || id == "ring");
+        // A recording has no oscillators or modes to choose.
+        let source = |id: &str| model != Model::Wav || !["density", "clang"].contains(&id);
+        every_control(base, |id| {
+            source(id) && (!id.starts_with("ring") || id == "ring")
+        });
         // These four need the ring modulation, and the fall needs a sweep.
         let ringing = change(base, &[("ring", 0.7), ("ringsweep", 12.), ("ringown", 0.3)]);
         every_control(ringing, |id| id.starts_with("ring"));
@@ -646,8 +680,17 @@ fn plate_paths_have_one_delay() {
 #[test]
 fn changing_the_model_fades_the_old_tail() {
     let hat = with(&[("decay", 3000.), ("stick", 0.), ("vary", 0.)]);
-    for (from, to) in [(hat, crash(&[("stick", 0.)])), (crash(&[]), hat)] {
-        let mut v = Voice::new(48000, 1).unwrap();
+    let wav = Params {
+        model: Model::Wav,
+        ..hat
+    };
+    for (from, to) in [
+        (hat, crash(&[("stick", 0.)])),
+        (crash(&[]), hat),
+        (wav, hat),
+        (hat, wav),
+    ] {
+        let mut v = voice(48000, 1, Model::Wav);
         v.hit(&from, 1., Open).unwrap();
         let (mut a, mut b) = (vec![0.; 5000], vec![0.; 5000]);
         v.render(&mut a, &mut b);
@@ -664,7 +707,7 @@ fn reset_fades_to_silence() {
     for model in MODELS {
         let mut p = with(&[("room", 1.), ("crush", 0.2), ("lowcut", 500.)]);
         p.model = model;
-        let mut v = Voice::new(48000, 1).unwrap();
+        let mut v = voice(48000, 1, model);
         v.hit(&p, 1., Open).unwrap();
         let (mut l, mut r) = (vec![0.; 1000], vec![0.; 1000]);
         v.render(&mut l, &mut r);
@@ -685,7 +728,7 @@ fn live(
     blocks: usize,
     mut at: impl FnMut(usize) -> (Params, f32),
 ) -> (Vec<f32>, usize) {
-    let mut v = Voice::new(48000, 1).unwrap();
+    let mut v = voice(48000, 1, p.model);
     v.hit(p, 1., how).unwrap();
     let mut out = vec![0.; blocks * 64];
     for (i, l) in out.chunks_mut(64).enumerate() {
@@ -862,10 +905,18 @@ fn cli_writes_stereo_float_and_protects_files() {
     let before = std::fs::read(&path).unwrap();
     assert!(!run(&args).status.success());
     assert_eq!(std::fs::read(&path).unwrap(), before);
+    // Its own output serves as a recording, and later options may change the model.
+    let recording = dir.join("recording.wav");
+    std::fs::rename(&path, &recording).unwrap();
+    let wav = ["synth", "--wav", recording.to_str().unwrap()];
+    assert!(run(&wav).status.success());
+    assert_ne!(std::fs::read(&path).unwrap(), before);
     std::fs::remove_file(&path).unwrap();
+    std::fs::remove_file(&recording).unwrap();
     for (bad, message) in [
-        ("synth --model wav", "not available yet"),
-        ("synth --model wav --room 1", "not available yet"),
+        ("synth --model wav", "needs a recording: --wav FILE"),
+        ("synth --wav missing.wav", "missing.wav: "),
+        ("synth --wav Cargo.toml", "Cargo.toml: "),
         ("synth --kit gong", "kit must be"),
         ("synth --decay 9000", "decay must be"),
         ("synth --what 1", "unknown option"),
@@ -878,4 +929,170 @@ fn cli_writes_stereo_float_and_protects_files() {
         assert!(!path.exists());
     }
     std::fs::remove_dir(&dir).unwrap();
+}
+
+/// Nothing but the recording itself.
+fn bare(changes: &[(&str, f32)]) -> Params {
+    let mut p = with(&[
+        ("noise", 0.),
+        ("color", 0.),
+        ("stick", 0.),
+        ("pedal", 1.),
+        ("decay", 8000.),
+        ("damp", 0.),
+        ("vary", 0.),
+        ("drive", 0.),
+        ("lowcut", 20.),
+        ("spread", 1.),
+        ("output", -20.),
+    ]);
+    p.model = Model::Wav;
+    change(p, changes)
+}
+fn sine(hz: f32, rate: u32, n: usize) -> Vec<f32> {
+    (0..n)
+        .map(|i| (TAU * (hz as f64 * i as f64 / rate as f64).fract() as f32).sin())
+        .collect()
+}
+/// Level of one frequency in dB, Hann window.
+fn tone_db(x: &[f32], hz: f32, rate: f32) -> f32 {
+    let (mut re, mut im) = (0f64, 0f64);
+    for (i, v) in x.iter().enumerate() {
+        let window = 0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / x.len() as f64).cos();
+        let (s, c) = (std::f64::consts::TAU * hz as f64 * i as f64 / rate as f64).sin_cos();
+        re += *v as f64 * window * c;
+        im += *v as f64 * window * s;
+    }
+    10. * ((re * re + im * im) as f32 / (x.len() as f32 / 4.).powi(2) + 1e-20).log10()
+}
+#[test]
+fn recording_keeps_its_sound_and_follows_tune() {
+    // A tone in the left channel and another one in the right.
+    let wav = [sine(3000., 44100, 66150), sine(9000., 44100, 66150)];
+    for (rate, tune, quality) in [
+        (48000, 0., 0.),
+        (44100, 0., 1.),
+        (96000, 0., 1.),
+        (48000, 12., 1.),
+        (48000, -12., 1.),
+        (48000, 24., 2.),
+    ] {
+        let mut v = Voice::new(rate, 1).unwrap();
+        v.load(&wav, 44100).unwrap();
+        let [l, r] = play(
+            &mut v,
+            &bare(&[("tune", tune), ("quality", quality)]),
+            &[(0, 1., Knob)],
+        );
+        let speed = (tune / 12.).exp2();
+        let length = l.len() as f32 / rate as f32;
+        assert!((length - 1.5 / speed).abs() < 0.02, "{tune}: {length} s");
+        let part = rate as usize / 100..rate as usize / 4;
+        for (x, hz, other) in [(&l, 3000., 9000.), (&r, 9000., 3000.)] {
+            if hz * speed > 20000. {
+                assert!(rms_db(&x[part.clone()]) < -60.);
+                continue;
+            }
+            // Take back the decay: what remains is a steady tone.
+            let steady = |x: &[f32]| -> Vec<f32> {
+                let growth = 6.9078 / (8. * 0.1f32.exp2() * rate as f32);
+                let x = x[part.clone()].iter().enumerate();
+                x.map(|(i, v)| v * (growth * i as f32).exp()).collect()
+            };
+            let level = tone_db(&steady(x), hz * speed, rate as f32);
+            // The level hardly depends on the frequency, all else is far below.
+            let other_level = tone_db(&steady(&l), 3000. * speed, rate as f32);
+            assert!((level - other_level).abs() < 0.4);
+            let x = steady(x);
+            // Out of the range of the host the other tone must be gone as well.
+            let folded = (other * speed).min(rate as f32 - other * speed);
+            let leak = if folded == hz * speed {
+                -200.
+            } else {
+                tone_db(&x, folded, rate as f32) - level
+            };
+            // Power without the tone, both through the same window.
+            let window = |i: usize| 0.5 - 0.5 * (TAU * i as f32 / x.len() as f32).cos();
+            let power: f64 = (0..x.len())
+                .map(|i| ((window(i) * x[i]) as f64).powi(2))
+                .sum();
+            let tone = 10f64.powf(level as f64 / 10.) * 3. / 16. * x.len() as f64;
+            let rest = 10. * (power / tone - 1.).abs().log10();
+            println!(
+                "{rate} Hz, tune {tune}, {hz} Hz: {level:.2} dB, leak {leak:.0}, rest {rest:.0}"
+            );
+            assert!(leak < -60. && rest < -45., "{leak} {rest}");
+        }
+    }
+}
+#[test]
+fn recordings_are_checked() {
+    let mut v = Voice::new(48000, 1).unwrap();
+    let noise = |n: usize| sine(5000., 48000, n);
+    let good = [noise(9000), noise(9000)];
+    for (wav, from) in [
+        (&[vec![], vec![]], 48000),
+        (&[noise(1), noise(1)], 48000),
+        (&[vec![0.; 900], vec![0.; 900]], 48000),
+        (&[noise(900), noise(800)], 48000),
+        (&[noise(900), vec![f32::NAN; 900]], 48000),
+        (&good, 100),
+    ] {
+        assert!(v.load(wav, from).is_err());
+        assert!(v.hit(&bare(&[]), 1., Knob).is_err());
+    }
+    // Only the first eight seconds of a long file play, and nothing remains of
+    // tones above the range of the host.
+    v.load(&[noise(480000), noise(480000)], 48000).unwrap();
+    let left = v.hit(&bare(&[]), 1., Knob).unwrap() - LATENCY;
+    assert!(left.abs_diff(8 * 48000) < 480, "{left}");
+    let high = sine(30000., 192000, 96000);
+    v.load(
+        &[
+            high.iter()
+                .zip(sine(4000., 192000, 96000))
+                .map(|(a, b)| a + b)
+                .collect(),
+            high.clone(),
+        ],
+        192000,
+    )
+    .unwrap();
+    let [l, r] = play(&mut v, &bare(&[]), &[(0, 1., Knob)]);
+    assert!(rms_db(&r[2400..12000]) < rms_db(&l[2400..12000]) - 60.);
+    // An error keeps the recording.
+    assert!(v.load(&[vec![], vec![]], 48000).is_err());
+    assert!(v.hit(&bare(&[]), 1., Knob).is_ok());
+}
+#[test]
+fn recording_rolls_without_clicks_or_runaway() {
+    // A low tone shows every step. The filters behind it only see the sum.
+    let wav = [sine(200., 48000, 96000), sine(200., 48000, 96000)];
+    let mut v = Voice::new(48000, 1).unwrap();
+    v.load(&wav, 48000).unwrap();
+    let p = bare(&[("damp", 0.3)]);
+    let single = play(&mut v, &p, &[(0, 1., Knob)]);
+    v.render(&mut [0.; 8], &mut [0.; 8]);
+    v.reset();
+    let hits: Vec<_> = (0..40).map(|i| (i * 4001, 1., Knob)).collect();
+    let roll = play(&mut v, &p, &hits);
+    println!(
+        "peak {} and {}, step {} and {}",
+        peak(&single),
+        peak(&roll),
+        steepest(&single[0]),
+        steepest(&roll[0])
+    );
+    assert!(peak(&roll) < 5. * peak(&single));
+    assert!(steepest(&roll[0]) < 0.35 * peak(&roll));
+    let early = rms_db(&roll[0][40000..70000]);
+    assert!((rms_db(&roll[0][120000..150000]) - early).abs() < 3.);
+    // Noise adds up in power: the roll grows, but not without a limit.
+    let level = |hits: &[_], at: usize| {
+        let [l, _] = play(&mut voice(48000, 1, Model::Wav), &p, hits);
+        rms_db(&l[at..at + 2000])
+    };
+    let growth = level(&hits, 120000) - level(&hits[..1], 0);
+    println!("noise roll grows by {growth:.1} dB");
+    assert!((1. ..9.).contains(&growth), "{growth}");
 }
