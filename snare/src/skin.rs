@@ -17,8 +17,8 @@ const BESSEL: [[f32; 19]; MODES] = [
     [0.00000, 0.00067, 0.00527, 0.01724, 0.03906, 0.07193, 0.11555, 0.16810, 0.22632, 0.28581, 0.34146, 0.38792, 0.42018, 0.43408, 0.42679, 0.39713, 0.34582, 0.27546, 0.19038],
     [0.00000, 0.17271, 0.32964, 0.45662, 0.54251, 0.58030, 0.56780, 0.50779, 0.40764, 0.27851, 0.13411, -0.01078, -0.14185, -0.24674, -0.31626, -0.34531, -0.33323, -0.28375, -0.20447],
 ];
-/// Repeated hits can raise a mode to this multiple of a single hit.
-const BUILD_UP: f32 = 1.5;
+/// FM index at full strike.
+const INDEX: f32 = 4.;
 
 /// Mode amplitudes for a strike position, 0 = centre, 1 = edge. The sum is 1.
 fn excitation(strike: f32) -> [f32; MODES] {
@@ -39,8 +39,9 @@ struct Mode {
 }
 impl Mode {
     /// Add energy to the ringing state. Only `re` moves, so the output has no step.
+    /// A roll fills the mode up to the level of its loudest hit, never above.
     fn strike(&mut self, energy: f32) {
-        let limit = (BUILD_UP * energy).max(self.re.hypot(self.im));
+        let limit = energy.max(self.re.hypot(self.im));
         let room = (limit * limit - self.im * self.im).max(0.).sqrt();
         self.re = (self.re + energy).min(room);
     }
@@ -61,12 +62,20 @@ struct Osc {
     decay: f32,
 }
 impl Osc {
-    fn triangle(&mut self, step: f32) -> f32 {
-        let y = 1. - 4. * ((self.phase + 0.25).fract() - 0.5).abs();
+    /// Advance by one sample. Returns the phase in cycles and the amplitude.
+    fn next(&mut self, step: f32) -> (f32, f32) {
+        let now = (self.phase, self.amp);
         self.phase = (self.phase + step * self.ratio).fract();
-        let y = y * self.amp;
         self.amp *= self.decay;
-        y
+        now
+    }
+    fn triangle(&mut self, step: f32) -> f32 {
+        let (phase, amp) = self.next(step);
+        (1. - 4. * ((phase + 0.25).fract() - 0.5).abs()) * amp
+    }
+    fn sine(&mut self, step: f32) -> f32 {
+        let (phase, amp) = self.next(step);
+        (TAU * phase).sin() * amp
     }
 }
 
@@ -82,7 +91,14 @@ pub(crate) struct Skin {
     bend: f32,
     fall: f32,
     gain: f32,
+    /// Source output without the carry.
+    body: f32,
     last: f32,
+    /// Old signal cut off by an oscillator restart, fading in about 1 ms.
+    carry: f32,
+    carry_step: f32,
+    /// Largest sample step of this hit and of the one before.
+    slope: [f32; 2],
 }
 impl Skin {
     pub fn new() -> Self {
@@ -97,12 +113,15 @@ impl Skin {
             bend: 0.,
             fall: 0.,
             gain: 1.,
+            body: 0.,
             last: 0.,
+            carry: 0.,
+            carry_step: 0.,
+            slope: [0.; 2],
         }
     }
-    /// `rate` includes oversampling. Returns the level that the new hit cuts off:
-    /// the caller fades it out. Membrane modes ring on and return 0.
-    pub fn hit(&mut self, p: &Params, gain: f32, rate: f32, host: f32) -> f32 {
+    /// `rate` includes oversampling. Membrane modes ring on, oscillators restart.
+    pub fn hit(&mut self, p: &Params, gain: f32, rate: f32, host: f32) {
         let switched = self.model != p.model;
         self.model = p.model;
         self.rate = rate;
@@ -116,18 +135,38 @@ impl Skin {
             let ring = p.ring / ratio.powf(3. * p.damp);
             (-6907.8 / (ring * rate)).exp()
         };
+        let osc = |ratio: f32, amp: f32, decay: f32| Osc {
+            phase: 0.,
+            amp,
+            ratio,
+            decay,
+        };
+        self.slope = [0., self.slope[0]];
+        if switched || p.model != Model::Skin {
+            self.carry = self.last;
+            self.carry_step = self.last.abs() * 1000. / rate;
+            self.body = 0.;
+        }
         match p.model {
-            Model::M909 => {
+            Model::M909 | Model::M808 => {
                 let ratio = 1.4 + 0.6 * p.tone;
-                let sum = 1. + p.strike;
-                let osc = |ratio: f32, level: f32| Osc {
-                    phase: 0.,
-                    amp: gain * level / sum,
-                    ratio,
-                    decay: decay(ratio),
-                };
-                self.osc = [osc(1., 1.), osc(ratio, p.strike)];
-                self.last
+                let amp = gain / (1. + p.strike);
+                self.osc = [
+                    osc(1., amp, decay(1.)),
+                    osc(ratio, amp * p.strike, decay(ratio)),
+                ];
+            }
+            Model::Fm => {
+                // The second oscillator is the modulator, its amplitude is the index.
+                let index = p.ring / 8f32.powf(p.damp);
+                self.osc = [
+                    osc(1., gain, decay(1.)),
+                    osc(
+                        1. + 2.5 * p.tone,
+                        INDEX * p.strike,
+                        (-6907.8 / (index * rate)).exp(),
+                    ),
+                ];
             }
             Model::Skin => {
                 if switched {
@@ -139,7 +178,6 @@ impl Skin {
                     m.decay = decay(m.ratio);
                     m.strike(energy[i] * gain);
                 }
-                if switched { self.last } else { 0. }
             }
         }
     }
@@ -149,10 +187,20 @@ impl Skin {
         if self.bend < 1e-20 {
             self.bend = 0.
         }
-        self.last = match self.model {
+        let body = match self.model {
             Model::M909 => {
                 let step = hz / self.rate;
                 self.osc[0].triangle(step) + self.osc[1].triangle(step)
+            }
+            Model::M808 => {
+                let step = hz / self.rate;
+                self.osc[0].sine(step) + self.osc[1].sine(step)
+            }
+            Model::Fm => {
+                let step = hz / self.rate;
+                let bend = self.osc[1].sine(step);
+                let (phase, amp) = self.osc[0].next(step);
+                (TAU * phase + bend).sin() * amp
             }
             Model::Skin => {
                 let mut sum = 0.;
@@ -163,6 +211,20 @@ impl Skin {
                 sum
             }
         };
+        let step = body - self.body;
+        self.body = body;
+        self.slope[0] = self.slope[0].max(step.abs());
+        if self.carry != 0. {
+            // Never move faster than the hits themselves do: a fade that runs
+            // along with the new attack waits until the attack turns back.
+            let limit = self.slope[0].max(self.slope[1]);
+            let fade = -self.carry.signum() * self.carry_step.min(self.carry.abs());
+            self.carry += fade.clamp(-limit - step, limit - step);
+            if self.carry.abs() < 1e-7 {
+                self.carry = 0.
+            }
+        }
+        self.last = body + self.carry;
         self.last
     }
     /// Skin movement before the hit gain, for the wire contact.
@@ -209,7 +271,7 @@ mod tests {
                 m.strike(1.);
                 assert_eq!(m.im, before);
             }
-            assert!(m.next(185., 48000.).abs() <= BUILD_UP + 1e-3);
+            assert!(m.next(185., 48000.).abs() <= 1. + 1e-3);
         }
     }
 }

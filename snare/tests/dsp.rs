@@ -1,7 +1,7 @@
 use snare::{CRACK, Model, Params, SKIN, SPECS, Voice, WIRES};
 use std::{f32::consts::TAU, process::Command};
 
-const MODELS: [Model; 2] = [Model::M909, Model::Skin];
+const MODELS: [Model; 4] = Model::ALL;
 
 fn start(model: Model) -> Params {
     Params {
@@ -258,7 +258,9 @@ fn every_control_changes_every_model() {
         for s in SPECS {
             let mut q = p;
             let mid = (s.min + s.max) / 2.;
-            q.set(s.id, if s.start < mid { s.max } else { s.min });
+            let far = if s.start < mid { s.max } else { s.min };
+            // The longest gate outlasts the start preset.
+            q.set(s.id, if s.id == "gate" { 50. } else { far });
             let other = hit(&q, 1., 48000, 1, 0);
             let n = base[0].len().min(other[0].len());
             let mut change = 0f32;
@@ -325,8 +327,8 @@ fn seeds_and_cli() {
         &["synth", "--tune"],
         &["synth", "--velocity", "2", "-o", "x.wav"],
         &["synth", "--rate", "10", "-o", "x.wav"],
-        &["synth", "--model", "808", "-o", "x.wav"],
-        &["synth", "--room", "0.5", "-o", "x.wav"],
+        &["synth", "--model", "707", "-o", "x.wav"],
+        &["synth", "--gate", "-1", "-o", "x.wav"],
         &["synth", "--nothing", "1", "-o", "x.wav"],
         &["nothing"],
     ] {
@@ -338,4 +340,248 @@ fn seeds_and_cli() {
     assert_eq!(read("a.wav"), before);
     assert!(!dir.join("x.wav").exists());
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Largest difference between neighbouring samples.
+fn step(x: &[f32]) -> f32 {
+    x.windows(2).fold(0., |m, w| m.max((w[1] - w[0]).abs()))
+}
+fn play(v: &mut Voice, n: usize) -> [Vec<f32>; 2] {
+    let mut out = [vec![0.; n], vec![0.; n]];
+    let [l, r] = &mut out;
+    v.render(l, r);
+    out
+}
+
+/// The body has no noise, so its steps compare directly. The 5% margin is the
+/// overshoot of the decimation filter where the old slope meets the new attack.
+#[test]
+fn retrigger_body_never_steps_more_than_one_hit() {
+    let mut worst = (0., String::new());
+    for model in MODELS {
+        for ring in [140., 800.] {
+            let p = Params {
+                ring,
+                vary: 0.,
+                ..start(model)
+            };
+            let mut single = vec![0.];
+            single.extend(&hit(&p, 1., 48000, 1, SKIN)[0]);
+            let single = step(&single);
+            for i in 1..400 {
+                for velocity in [0.2, 1.] {
+                    let at = i * 23;
+                    let mut v = Voice::new(48000, 1).unwrap();
+                    v.solo(SKIN);
+                    v.hit(&p, 1.).unwrap();
+                    let mut out = play(&mut v, at)[0].clone();
+                    v.hit(&p, velocity).unwrap();
+                    out.extend(&play(&mut v, 960)[0]);
+                    let ratio = step(&out[at - 1..]) / single;
+                    if ratio > worst.0 {
+                        worst = (ratio, format!("{model:?} ring {ring} at {at}, {velocity}"));
+                    }
+                }
+            }
+        }
+    }
+    println!("worst retrigger step: {worst:?}");
+    assert!(worst.0 <= 1.05, "{worst:?}");
+}
+
+/// With noise, compare what is left of the old hit under the new one.
+#[test]
+fn retrigger_leaves_no_step_in_the_old_tail() {
+    let mut worst = (0., String::new());
+    for model in MODELS {
+        for room in [0., 1.] {
+            // Low levels keep saturation out of the comparison.
+            let p = Params {
+                room,
+                drive: 0.,
+                grit: 0.,
+                output: 0.,
+                crack: 0.2,
+                wires: 0.2,
+                ..start(model)
+            };
+            let first = hit(&p, 0.5, 48000, 1, 0);
+            // The same second hit from silence, with the same noise.
+            let mut v = Voice::new(48000, 1).unwrap();
+            let n = v.hit(&p, 0.5).unwrap();
+            play(&mut v, n);
+            v.hit(&p, 0.5).unwrap();
+            let second = play(&mut v, 960);
+            for i in 1..200 {
+                let at = i * 37;
+                let mut v = Voice::new(48000, 1).unwrap();
+                v.hit(&p, 0.5).unwrap();
+                let head = play(&mut v, at);
+                v.hit(&p, 0.5).unwrap();
+                let both = play(&mut v, 960);
+                for c in 0..2 {
+                    let mut tail = vec![head[c][at - 1]];
+                    tail.extend(both[c].iter().zip(&second[c]).map(|(a, b)| a - b));
+                    let ratio = step(&tail) / step(&first[c]);
+                    if ratio > worst.0 {
+                        worst = (ratio, format!("{model:?} room {room} at {at}"));
+                    }
+                }
+            }
+        }
+    }
+    println!("worst tail step: {worst:?}");
+    assert!(worst.0 <= 1., "{worst:?}");
+}
+
+#[test]
+fn a_fast_roll_does_not_grow() {
+    for model in MODELS {
+        let p = Params {
+            ring: 800.,
+            decay: 1000.,
+            room: 1.,
+            rattle: 0.5,
+            drive: 0.,
+            vary: 0.,
+            ..start(model)
+        };
+        let mut v = Voice::new(48000, 1).unwrap();
+        // Sixteenths at 180 BPM.
+        let level: Vec<_> = (0..64)
+            .map(|_| {
+                v.hit(&p, 1.).unwrap();
+                rms(&play(&mut v, 4000)[0])
+            })
+            .collect();
+        let early = level[8..16].iter().sum::<f32>();
+        let late = level[56..].iter().sum::<f32>();
+        assert!(ratio_db(late, early).abs() < 1., "{model:?}: {level:?}");
+        assert!(ratio_db(late / 8., level[0]) < 3., "{model:?}: {level:?}");
+    }
+}
+
+#[test]
+fn reset_fades_and_restarts_the_sequence() {
+    for model in MODELS {
+        let p = Params {
+            room: 0.5,
+            vary: 1.,
+            ..start(model)
+        };
+        let mut v = Voice::new(48000, 1).unwrap();
+        let sequence = |v: &mut Voice| {
+            let mut out = Vec::new();
+            for velocity in [1., 0.3, 0.7] {
+                v.hit(&p, velocity).unwrap();
+                let [l, r] = play(v, 3000);
+                out.extend(l);
+                out.extend(r);
+            }
+            out
+        };
+        let first = sequence(&mut v);
+        let last = first[first.len() - 1];
+        v.reset();
+        assert_eq!(v.remaining(), 0);
+        let [_, r] = play(&mut v, 480);
+        assert_eq!(r[0], last);
+        assert!(step(&r) <= last.abs() / 40.);
+        assert!(r[60..].iter().all(|&x| x == 0.));
+        assert_eq!(sequence(&mut v), first, "{model:?}");
+    }
+}
+
+#[test]
+fn room_is_stereo_and_survives_a_new_hit() {
+    let p = Params {
+        spread: 0.,
+        room: 1.,
+        ..Default::default()
+    };
+    let [l, r] = hit(&p, 1., 48000, 1, 0);
+    assert_ne!(l, r);
+    // A silent second hit leaves the room of the first one ringing.
+    let mut v = Voice::new(48000, 1).unwrap();
+    v.hit(&p, 1.).unwrap();
+    play(&mut v, 7200);
+    v.hit(&p, 0.).unwrap();
+    let after = rms(&play(&mut v, 2400)[0]);
+    let alone = rms(&l[7200..9600]);
+    assert!(ratio_db(after, alone).abs() < 3., "{after} {alone}");
+}
+
+#[test]
+fn gate_cuts_the_room() {
+    for (rate, gate) in [(48000, 1.), (48000, 80.), (96000, 300.)] {
+        let p = Params {
+            gate,
+            room: 1.,
+            ..Default::default()
+        };
+        let [l, _] = hit(&p, 1., rate, 1, 0);
+        let open = Params { gate: 0., ..p };
+        let [free, _] = hit(&open, 1., rate, 1, 0);
+        let ms = l.len() as f32 * 1000. / rate as f32;
+        assert!((ms - gate - 5.).abs() < 0.2, "{ms}");
+        let at = (gate * 0.001 * rate as f32) as usize - 10;
+        assert_eq!(l[..at], free[..at]);
+        assert!(free.len() > l.len());
+        assert!(l[l.len() - 1].abs() < 0.002);
+    }
+}
+
+/// The voice must not stop while something is audible.
+#[test]
+fn voices_end_in_silence() {
+    for model in MODELS {
+        for (room, drive, rattle) in [(0., 4., 0.25), (0., 30., 1.), (1., 4., 0.25), (1., 30., 1.)]
+        {
+            let p = Params {
+                room,
+                drive,
+                rattle,
+                ..start(model)
+            };
+            let [l, _] = hit(&p, 1., 48000, 1, 0);
+            let end = l.len() - 240;
+            let level = 20. * rms(&l[end - 480..end]).log10();
+            assert!(
+                level < -65.,
+                "{model:?} {room} {drive} {rattle}: {level} dB"
+            );
+        }
+    }
+}
+
+#[test]
+fn control_changes_under_a_tail_do_not_click() {
+    for model in MODELS {
+        let p = Params {
+            ring: 800.,
+            vary: 0.,
+            quality: 2.,
+            ..start(model)
+        };
+        let single = step(&hit(&p, 1., 48000, 1, SKIN)[0]);
+        for (id, value) in [
+            ("quality", 0.),
+            ("quality", 1.),
+            ("output", -30.),
+            ("bias", 1.),
+        ] {
+            let mut q = p;
+            q.set(id, value);
+            for at in (500..3000).step_by(101) {
+                let mut v = Voice::new(48000, 1).unwrap();
+                v.solo(SKIN);
+                v.hit(&p, 1.).unwrap();
+                let mut out = play(&mut v, at)[0].clone();
+                v.hit(&q, 0.05).unwrap();
+                out.extend(&play(&mut v, 200)[0]);
+                let ratio = step(&out[at - 1..]) / single;
+                assert!(ratio < 1.5, "{model:?} {id} {value} at {at}: {ratio}");
+            }
+        }
+    }
 }

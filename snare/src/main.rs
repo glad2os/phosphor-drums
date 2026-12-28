@@ -15,7 +15,7 @@ const HELP: &str = "snare synth [OPTIONS] [-o snare.wav]
 snare audition [-o DIRECTORY] [--rate 48000]
 Output is stereo 32-bit float WAV. Existing files are protected.
 Options:
-  --model 909|skin (default 909)
+  --model 909|skin|808|fm (default 909)
   --velocity 0..1 (default 1) --seed INTEGER (default 1)
   --rate 8000..384000 (default 48000)";
 
@@ -35,6 +35,8 @@ fn name(model: Model) -> &'static str {
     match model {
         Model::M909 => "909",
         Model::Skin => "skin",
+        Model::M808 => "808",
+        Model::Fm => "fm",
     }
 }
 
@@ -129,9 +131,25 @@ fn takes() -> Vec<Take> {
         ("loose", "low tuning, loose driven wires", &[("tune", 145.), ("ring", 380.), ("tight", 0.05), ("rattle", 1.), ("decay", 320.), ("color", 2400.), ("spread", 0.5)]),
         ("driven", "harmonic modes, heavy saturation", &[("tone", 0.), ("strike", 0.6), ("drive", 18.), ("grit", 12.), ("ring", 220.), ("rattle", 0.7)]),
     ];
+    const M808: [Sound; 6] = [
+        ("start", "start preset with the 808 model", &[]),
+        ("short", "short and bright", &[("tune", 200.), ("ring", 80.), ("decay", 110.), ("color", 4800.), ("strike", 0.6)]),
+        ("round", "round body, few wires", &[("tune", 165.), ("ring", 300.), ("drop", 3.), ("wires", 0.35), ("crack", 0.3)]),
+        ("snappy", "wires in front", &[("wires", 1.4), ("decay", 260.), ("rattle", 0.), ("air", 0.6), ("ring", 100.)]),
+        ("room", "medium room", &[("room", 0.5), ("ring", 160.)]),
+        ("driven", "heavy saturation", &[("drive", 20.), ("bias", 0.4), ("grit", 10.), ("ring", 200.), ("rattle", 0.6)]),
+    ];
+    const FM: [Sound; 6] = [
+        ("start", "start preset with the FM model", &[]),
+        ("metal", "high index, inharmonic", &[("tone", 0.83), ("strike", 0.9), ("damp", 0.2), ("ring", 240.)]),
+        ("knock", "fast index decay", &[("tone", 0.4), ("strike", 1.), ("damp", 1.), ("ring", 120.), ("tight", 0.7)]),
+        ("deep", "low tuning, slow drop", &[("tune", 120.), ("drop", 12.), ("fall", 60.), ("strike", 0.4), ("ring", 280.)]),
+        ("gated", "room cut by the gate", &[("room", 0.9), ("gate", 140.), ("wires", 1.1), ("decay", 300.)]),
+        ("driven", "heavy saturation", &[("drive", 18.), ("strike", 0.7), ("grit", 12.), ("rattle", 0.7)]),
+    ];
     let one = || vec![(0., 1.)];
     let mut list = Vec::new();
-    for (model, sounds) in [(Model::M909, M909), (Model::Skin, SKIN)] {
+    for (model, sounds) in [(Model::M909, M909), (Model::Skin, SKIN), (Model::M808, M808), (Model::Fm, FM)] {
         let m = name(model);
         for (i, (title, about, changes)) in sounds.into_iter().enumerate() {
             list.push(Take { file: format!("{m}-sound-{}-{title}.wav", i + 1), about, p: preset(model, changes), hits: one() });
@@ -146,6 +164,13 @@ fn takes() -> Vec<Take> {
             list.push(Take { file: format!("{m}-roll-vary-{v:.1}.wav"), about: "sixteenths, 125 BPM, ghost notes", p: preset(model, &[("vary", v)]), hits: roll() });
         }
     }
+    for v in [0.25, 0.5, 1.] {
+        list.push(Take { file: format!("909-room-{v:.2}.wav"), about: "room series", p: preset(Model::M909, &[("room", v)]), hits: one() });
+    }
+    for v in [60., 150.] {
+        list.push(Take { file: format!("909-room-gate-{v:.0}.wav"), about: "full room, gate series", p: preset(Model::M909, &[("room", 1.), ("gate", v)]), hits: one() });
+    }
+    list.push(Take { file: "909-roll-room.wav".into(), about: "sixteenths over a ringing room", p: preset(Model::M909, &[("room", 0.4)]), hits: roll() });
     list
 }
 fn audition(dir: &Path, rate: u32) -> Result<()> {
@@ -211,15 +236,11 @@ fn run() -> Result<()> {
             "--velocity" if synth => velocity = v.parse()?,
             "--seed" if synth => seed = v.parse()?,
             "--model" if synth => {
-                p.model = match v.to_lowercase().as_str() {
-                    "909" => Model::M909,
-                    "skin" => Model::Skin,
-                    "808" | "fm" => return Err(format!("model {v} is not implemented yet").into()),
-                    _ => return Err("model must be 909 or skin".into()),
-                }
-            }
-            "--room" | "--gate" if synth => {
-                return Err(format!("{key} is not implemented yet").into());
+                let v = v.to_lowercase();
+                p.model = Model::ALL
+                    .into_iter()
+                    .find(|&m| name(m) == v)
+                    .ok_or("model must be 909, skin, 808 or fm")?;
             }
             _ => {
                 let id = key.strip_prefix("--").filter(|_| synth).unwrap_or("");
