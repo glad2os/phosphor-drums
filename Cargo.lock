@@ -22,3 +22,11 @@ version = "0.1.0"
 dependencies = [
  "hound",
 ]
+
+[[package]]
+name = "snare"
+version = "0.1.0"
+dependencies = [
+ "hound",
+ "phosphor-core",
+]
