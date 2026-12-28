@@ -14,7 +14,7 @@ struct Line {
     gain: f32,
 }
 
-pub(crate) struct Room {
+pub struct Room {
     lines: [Line; 4],
     smooth: f32,
     rate: f32,

@@ -1,0 +1,16 @@
+[package]
+name = "metal"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.87"
+publish = false
+
+[features]
+vst = []
+
+[dependencies]
+hound = "3.5.1"
+phosphor-core = { path = "../core" }
+
+[lib]
+crate-type = ["rlib", "staticlib"]

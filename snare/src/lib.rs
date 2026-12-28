@@ -1,12 +1,11 @@
 //! Stereo snare voice: a crack, a tuned skin and wires that react to it.
 //! `Voice` never allocates after construction.
-mod room;
 mod sample;
 mod skin;
 #[cfg(feature = "vst")]
 mod vst;
 mod wires;
-use phosphor_core::{Halfband, clip, db};
+use phosphor_core::{Halfband, Room, clip, db};
 use std::f32::consts::TAU;
 
 /// Tone source of the skin layer.
@@ -279,7 +278,7 @@ pub struct Voice {
     skin: skin::Skin,
     wires: wires::Wires,
     drive: [Drive; 2],
-    room: room::Room,
+    room: Room,
     /// Recordings that replace the synthetic crack and the wire noise.
     crack_wav: Vec<f32>,
     wires_wav: Vec<f32>,
@@ -311,7 +310,7 @@ impl Voice {
             skin: skin::Skin::new(),
             wires: Default::default(),
             drive: Default::default(),
-            room: room::Room::new(rate as f32),
+            room: Room::new(rate as f32),
             crack_wav: Vec::new(),
             wires_wav: Vec::new(),
             wires_level: 0.,
@@ -428,7 +427,7 @@ impl Voice {
         let mut ms = (q.ring * (80. + q.drive)).max(q.decay * (80. + q.drive + q.grit)) / 60.;
         if q.room > 0. {
             // The room starts from the loudest moment and smears it a little.
-            ms = ms.max(room::Room::tail(q.room) * 80. / 60.) + 100.;
+            ms = ms.max(Room::tail(q.room) * 80. / 60.) + 100.;
         }
         let samples = |ms: f32| (ms * 0.001 * self.rate) as usize;
         self.left = self.left.max(samples(ms.min(4000.)));

@@ -17,6 +17,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "metal"
+version = "0.1.0"
+dependencies = [
+ "hound",
+ "phosphor-core",
+]
+
+[[package]]
 name = "phosphor-core"
 version = "0.1.0"
 dependencies = [
