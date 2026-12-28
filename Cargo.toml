@@ -15,6 +15,11 @@ phosphor-core = { path = "core" }
 lto = "thin"
 codegen-units = 1
 
+# The long renders in the tests of metal take many minutes without optimization.
+# Overflow checks and debug assertions stay on.
+[profile.dev.package.metal]
+opt-level = 2
+
 [lib]
 crate-type = ["rlib", "staticlib"]
 
